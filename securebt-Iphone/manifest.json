@@ -1,0 +1,14 @@
+{
+    "name": "SecureBT Messenger",
+    "short_name": "SecureBT",
+    "description": "Анонимный mesh мессенджер через Bluetooth",
+    "start_url": "/",
+    "display": "standalone",
+    "background_color": "#0a0a0f",
+    "theme_color": "#0a0a0f",
+    "orientation": "portrait-primary",
+    "categories": ["communication"],
+    "icons": [
+        { "src": "icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any maskable" }
+    ]
+}

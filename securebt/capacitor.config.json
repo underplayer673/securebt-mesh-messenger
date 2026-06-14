@@ -1,0 +1,23 @@
+{
+  "appId": "com.securebt.messenger",
+  "appName": "SecureBT",
+  "webDir": "www",
+  "android": {
+    "allowMixedContent": false,
+    "captureInput": true,
+    "webContentsDebuggingEnabled": false
+  },
+  "plugins": {
+    "BluetoothLe": {
+      "displayStrings": {
+        "scanning": "Поиск устройств...",
+        "cancel": "Отмена",
+        "availableDevices": "Найденные устройства",
+        "noDeviceFound": "Устройства не найдены"
+      }
+    }
+  },
+  "server": {
+    "androidScheme": "https"
+  }
+}

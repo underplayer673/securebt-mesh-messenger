@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">SecureBT</string>
+    <string name="title_activity_main">SecureBT</string>
+    <string name="package_name">com.securebt.messenger</string>
+    <string name="custom_url_scheme">com.securebt.messenger</string>
+</resources>

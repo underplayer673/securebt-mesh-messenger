@@ -1,0 +1,484 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <meta name="theme-color" content="#0a0a0f">
+    <meta name="mobile-web-app-capable" content="yes">
+    <meta name="apple-mobile-web-app-capable" content="yes">
+    <title>SecureBT</title>
+    <link rel="stylesheet" href="css/style.css">
+    <link rel="manifest" href="manifest.json">
+</head>
+<body>
+
+<!-- ═══════════════ ЗАГРУЗКА ═══════════════ -->
+<div id="screen-loading" class="screen active">
+    <div class="loading-wrap">
+        <div class="logo-anim">🔐</div>
+        <h1 class="logo-title">SecureBT</h1>
+        <p class="logo-sub">Mesh · Анонимно · Без интернета</p>
+        <div class="spinner"></div>
+        <p id="loading-text" class="loading-text">Инициализация...</p>
+    </div>
+</div>
+
+<!-- ═══════════════ ГЛАВНЫЙ ═══════════════ -->
+<div id="screen-main" class="screen">
+    <div class="header">
+        <div class="header-left">
+            <div class="my-id-badge">
+                <span class="dot green"></span>
+                <span id="my-id-display">...</span>
+            </div>
+        </div>
+        <div class="header-right">
+            <button class="icon-btn" onclick="UI.showScreen('screen-settings')">⚙️</button>
+        </div>
+    </div>
+
+    <!-- Mesh статус -->
+    <div id="mesh-status-bar" class="mesh-bar hidden">
+        <span id="mesh-nodes-count">🌐 Mesh: 0 узлов</span>
+        <span id="mesh-hops">макс. 0 хопов</span>
+    </div>
+
+    <div class="tabs">
+        <button class="tab active" data-tab="chats" onclick="UI.switchTab('chats')">💬 Чаты</button>
+        <button class="tab" data-tab="groups" onclick="UI.switchTab('groups')">👥 Группы</button>
+        <button class="tab" data-tab="scan" onclick="UI.switchTab('scan')">📡 Сеть</button>
+    </div>
+
+    <!-- ТАБ: Личные чаты -->
+    <div id="tab-chats" class="tab-content active">
+        <div id="contacts-list" class="list-container">
+            <div class="empty-state">
+                <div class="empty-icon">📡</div>
+                <p>Нет контактов</p>
+                <small>Перейди в "Сеть" для поиска</small>
+            </div>
+        </div>
+    </div>
+
+    <!-- ТАБ: Группы -->
+    <div id="tab-groups" class="tab-content">
+        <div class="fab-container">
+            <button class="fab" onclick="UI.showCreateGroup()">+ Создать группу</button>
+        </div>
+        <div id="groups-list" class="list-container">
+            <div class="empty-state">
+                <div class="empty-icon">👥</div>
+                <p>Нет групп</p>
+                <small>Создай группу или дождись приглашения</small>
+            </div>
+        </div>
+    </div>
+
+    <!-- ТАБ: Сеть -->
+    <div id="tab-scan" class="tab-content">
+        <div class="scan-wrap">
+            <div class="mesh-visual" id="mesh-visual">
+                <div class="mesh-center-node">
+                    <span>Я</span>
+                </div>
+            </div>
+            <button id="btn-scan" class="btn-primary" onclick="BT.startScan()">
+                📡 Начать поиск
+            </button>
+            <button id="btn-advertise" class="btn-secondary-inline" onclick="BT.startAdvertising()">
+                📢 Стать видимым
+            </button>
+            <div id="scan-status" class="scan-status"></div>
+            <div id="devices-list" class="devices-list"></div>
+        </div>
+    </div>
+</div>
+
+<!-- ═══════════════ ЧАТ ═══════════════ -->
+<div id="screen-chat" class="screen">
+    <div class="chat-header">
+        <button class="back-btn" onclick="UI.backFromChat()">←</button>
+        <div class="chat-avatar" id="chat-avatar">??</div>
+        <div class="chat-peer-info">
+            <span class="peer-name" id="chat-peer-name">Контакт</span>
+            <span class="peer-status" id="chat-peer-status">•••</span>
+        </div>
+        <div class="chat-actions">
+            <button class="icon-btn" onclick="MediaManager.startVideoCall()" title="Видео">🎥</button>
+            <button class="icon-btn" onclick="MediaManager.startVoiceCall()" title="Голос">📞</button>
+            <button class="icon-btn" onclick="UI.showChatInfo()" title="Инфо">ℹ️</button>
+        </div>
+    </div>
+
+    <div id="pinned-msg-bar" class="hidden" style="background:#1a1a24; padding:8px 15px; border-bottom:1px solid #333; font-size:13px; display:flex; justify-content:space-between; align-items:center;">
+        <div id="pinned-msg-text" style="color:#aaa; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; max-width:90%;">📌 Закреп: ...</div>
+        <button onclick="document.getElementById('pinned-msg-bar').classList.add('hidden')" style="background:none;border:none;color:#fff;font-size:16px;">✕</button>
+    </div>
+    <div id="messages-container" class="messages-container">
+        <div class="system-msg">🔐 E2E шифрование · AES-256-GCM</div>
+    </div>
+
+    <!-- Медиа предпросмотр -->
+    <div id="media-preview" class="media-preview hidden">
+        <button class="media-preview-close" onclick="MediaManager.clearPreview()">✕</button>
+        <img id="preview-img" class="hidden">
+        <video id="preview-video" class="hidden" controls></video>
+        <div id="preview-audio" class="hidden">
+            <div class="audio-preview-icon">🎤</div>
+            <span id="preview-audio-duration">0:00</span>
+        </div>
+        <div id="preview-circle" class="hidden">
+            <div class="circle-preview-icon">⭕</div>
+            <span>Кружочек готов</span>
+        </div>
+    </div>
+
+    <!-- Ввод сообщения -->
+    <div class="message-input-wrap">
+        <div class="input-actions-left">
+            <button class="media-btn" onclick="MediaManager.showMediaMenu()">📎</button>
+        </div>
+        <input
+            type="text"
+            id="message-input"
+            placeholder="Сообщение..."
+            onkeypress="if(event.key==='Enter')ChatUI.sendMessage()"
+            oninput="ChatUI.onTyping()"
+            autocomplete="off"
+            autocorrect="off"
+        >
+        <div class="input-actions-right">
+            <button
+                id="btn-voice"
+                class="voice-btn"
+                onpointerdown="MediaManager.startVoice(event)"
+                onpointerup="MediaManager.stopVoice(event)"
+                onpointercancel="MediaManager.stopVoice(event)"
+                onpointerleave="MediaManager.stopVoice(event)"
+            >🎤</button>
+            <button id="btn-send" class="send-btn hidden" onclick="ChatUI.sendMessage()">➤</button>
+        </div>
+    </div>
+
+    <!-- Медиа меню -->
+    <div id="media-menu" class="media-menu hidden">
+        <button onclick="MediaManager.pickPhoto()">📷 Фото</button>
+        <button onclick="MediaManager.pickVideo()">🎥 Видео</button>
+        <button onclick="MediaManager.startCircle()">⭕ Кружочек</button>
+        <button onclick="MediaManager.pickFile()">📁 Файл</button>
+        <button onclick="MediaManager.hideMediaMenu()">✕ Закрыть</button>
+    </div>
+
+    <!-- Скрытые инпуты -->
+    <input type="file" id="file-photo" accept="image/*" capture="camera" class="hidden" onchange="MediaManager.onPhotoSelected(event)">
+    <input type="file" id="file-video" accept="video/*" capture="camcorder" class="hidden" onchange="MediaManager.onVideoSelected(event)">
+    <input type="file" id="file-any" accept="*/*" class="hidden" onchange="MediaManager.onFileSelected(event)">
+    <input type="file" id="file-avatar" accept="image/*" class="hidden" onchange="App.setAvatarFromFile(event.target.files[0]); event.target.value=''">
+</div>
+
+<!-- ═══════════════ СОЗДАНИЕ ГРУППЫ ═══════════════ -->
+<div id="screen-create-group" class="screen">
+    <div class="settings-header">
+        <button class="back-btn" onclick="UI.showScreen('screen-main')">←</button>
+        <h2>Новая группа</h2>
+    </div>
+    <div class="settings-container">
+        <div class="settings-card">
+            <input type="text" id="group-name-input" placeholder="Название группы..." class="text-input">
+        </div>
+        <div class="settings-section-title">Участники (все контакты)</div>
+        <div id="group-members-select" class="settings-card members-select"></div>
+        <button class="btn-primary full-width" onclick="GroupChat.createGroup()">
+            Создать группу
+        </button>
+    </div>
+</div>
+
+<!-- ═══════════════ НАСТРОЙКИ ═══════════════ -->
+<div id="screen-settings" class="screen">
+    <div class="settings-header">
+        <button class="back-btn" onclick="UI.showScreen('screen-main')">←</button>
+        <h2>Настройки</h2>
+    </div>
+    <div class="settings-container">
+
+        <div class="settings-section">
+            <div class="settings-section-title">👤 Профиль</div>
+            <div class="settings-card">
+                <div class="setting-row">
+                    <span>Мой ID</span>
+                    <code id="settings-my-id">...</code>
+                </div>
+                <div class="setting-row">
+                    <span>Fingerprint</span>
+                    <code id="settings-fp" class="small-code">...</code>
+                </div>
+                <button class="btn-secondary" onclick="App.regenerateIdentity()">🔄 Новый ID</button>
+            </div>
+        </div>
+
+        <div class="settings-section">
+            <div class="settings-section-title">📡 Bluetooth</div>
+            <div class="settings-card">
+                <div class="setting-row">
+                    <div><span>BLE режим</span><small>Low Energy (рекомендуется)</small></div>
+                    <label class="toggle">
+                        <input type="checkbox" id="toggle-ble" checked onchange="BT.setMode(this.checked)">
+                        <span class="slider"></span>
+                    </label>
+                </div>
+                <div class="setting-row">
+                    <div><span>Классический BT</span><small>Больше дальность</small></div>
+                    <label class="toggle">
+                        <input type="checkbox" id="toggle-classic" onchange="BT.setClassicMode(this.checked)">
+                        <span class="slider"></span>
+                    </label>
+                </div>
+                <div class="setting-row">
+                    <span>Режим</span>
+                    <span id="bt-mode-label" class="badge-green">BLE</span>
+                </div>
+                <div class="setting-row">
+                    <span>Дальность</span>
+                    <span id="bt-range-label">~100м</span>
+                </div>
+            </div>
+        </div>
+
+        <div class="settings-section">
+            <div class="settings-section-title">🌐 Mesh сеть</div>
+            <div class="settings-card">
+                <div class="setting-row">
+                    <div><span>Mesh маршрутизация</span><small>Передача через узлы</small></div>
+                    <label class="toggle">
+                        <input type="checkbox" id="toggle-mesh" checked onchange="MeshRouter.setEnabled(this.checked)">
+                        <span class="slider"></span>
+                    </label>
+                </div>
+                <div class="setting-row">
+                    <span>Макс. хопов</span>
+                    <select id="mesh-max-hops" class="select-input" onchange="MeshRouter.setMaxHops(this.value)">
+                        <option value="3">3 хопа</option>
+                        <option value="5" selected>5 хопов</option>
+                        <option value="7">7 хопов</option>
+                    </select>
+                </div>
+                <div class="setting-row">
+                    <span>Узлов в сети</span>
+                    <span id="settings-mesh-nodes">0</span>
+                </div>
+            </div>
+        </div>
+
+        <div class="settings-section">
+            <div class="settings-section-title">🔒 Шифрование</div>
+            <div class="settings-card">
+                <div class="setting-row"><span>Тип</span><span class="badge-green">AES-256-GCM</span></div>
+                <div class="setting-row"><span>Обмен ключами</span><span class="badge-green">ECDH P-256</span></div>
+                <div class="setting-row"><span>Подпись</span><span class="badge-green">ECDSA</span></div>
+                <div class="setting-row">
+                    <div><span>Perfect Forward Secrecy</span><small>Удалять ключи при выходе</small></div>
+                    <label class="toggle">
+                        <input type="checkbox" id="toggle-pfs" checked>
+                        <span class="slider"></span>
+                    </label>
+                </div>
+            </div>
+        </div>
+
+        <div class="settings-section">
+            <div class="settings-section-title">💾 Хранилище</div>
+            <div class="settings-card">
+                <div class="setting-row">
+                    <div><span>История сообщений</span><small>IndexedDB на устройстве</small></div>
+                    <label class="toggle">
+                        <input type="checkbox" id="toggle-history" checked onchange="Storage.setEnabled(this.checked)">
+                        <span class="slider"></span>
+                    </label>
+                </div>
+                <div class="setting-row">
+                    <span>Занято места</span>
+                    <span id="storage-size">0 MB</span>
+                </div>
+                <button class="btn-danger" onclick="Storage.clearAll()">🗑️ Очистить историю</button>
+            </div>
+        </div>
+
+        <div class="settings-section">
+            <div class="settings-section-title">🌐 Интернет (WebRTC)</div>
+            <div class="settings-card">
+                <div class="setting-row">
+                    <div><span>Через Интернет</span><small>Шифрованный P2P-канал</small></div>
+                    <label class="toggle">
+                        <input type="checkbox" id="toggle-internet" onchange="if(window.InternetManager) InternetManager.setEnabled(this.checked)">
+                        <span class="slider"></span>
+                    </label>
+                </div>
+                <div class="setting-row"><span>Статус</span><span id="internet-status" class="badge-green" style="background: #555;">Оффлайн</span></div>
+                <div class="setting-row">
+                    <div><span>Signaling</span><small>wss:// сервер для поиска контактов через интернет</small></div>
+                    <input type="text" id="internet-signal-server" class="text-input" placeholder="wss://...">
+                </div>
+                <button class="btn-secondary" onclick="InternetManager.setSignalServer(document.getElementById('internet-signal-server').value)">Сохранить signaling</button>
+            </div>
+        </div>
+
+        <div class="settings-section">
+            <div class="settings-section-title">👤 Профиль</div>
+            <div class="settings-card">
+                <div class="setting-row">
+                    <div><span>Ник</span><small>Виден контактам при обмене ключами</small></div>
+                    <input type="text" id="settings-display-name" class="text-input" maxlength="24" placeholder="Мой ник">
+                </div>
+                <div class="setting-row">
+                    <div class="avatar settings-avatar" id="settings-avatar-preview">??</div>
+                    <div class="settings-actions">
+                        <button class="btn-secondary" onclick="document.getElementById('file-avatar').click()">Фото</button>
+                        <button class="btn-secondary" onclick="App.clearAvatar()">Убрать</button>
+                    </div>
+                </div>
+                <button class="btn-secondary" onclick="App.setDisplayName(document.getElementById('settings-display-name').value)">Сохранить ник</button>
+            </div>
+        </div>
+
+        <div class="settings-section">
+            <div class="settings-section-title">🔔 Уведомления и фон</div>
+            <div class="settings-card">
+                <div class="setting-row">
+                    <div><span>Пуш о сообщениях</span><small>Работает, когда приложение свернуто</small></div>
+                    <label class="toggle">
+                        <input type="checkbox" id="toggle-notifications" onchange="NotifyManager.setEnabled(this.checked)">
+                        <span class="slider"></span>
+                    </label>
+                </div>
+                <div class="settings-actions">
+                    <button class="btn-secondary" onclick="NotifyManager.minimize()">Свернуть в фон</button>
+                    <button class="btn-danger" onclick="NotifyManager.closeApp()">Закрыть полностью</button>
+                </div>
+            </div>
+        </div>
+
+        <div class="settings-section">
+            <div class="settings-section-title">🎨 Тема</div>
+            <div class="settings-card">
+                <div class="setting-row">
+                    <span>Оформление</span>
+                    <select id="settings-theme" class="select-input" onchange="App.setTheme(this.value)">
+                        <option value="theme-dark">Тёмная</option>
+                        <option value="theme-purple">Тёмно-фиолетовая</option>
+                        <option value="theme-blue">Тёмно-синяя</option>
+                        <option value="theme-red">Красная</option>
+                        <option value="theme-green">Зелёная</option>
+                        <option value="theme-contrast">Контрастная</option>
+                    </select>
+                </div>
+            </div>
+        </div>
+
+        <div class="settings-section"><div class="settings-section-title">🛡️ Приватность</div>
+            <div class="settings-card">
+                <div class="setting-row">
+                    <div><span>Пароль разблокировки</span><small>AES-256-GCM, нужен при запуске и после сворачивания</small></div>
+                </div>
+                <input type="password" id="settings-lock-password" class="text-input" placeholder="Новый пароль..." autocomplete="new-password">
+                <div class="settings-actions">
+                    <button class="btn-secondary" onclick="App.setLockPassword()">Сохранить пароль</button>
+                    <button class="btn-danger" onclick="App.clearLockPassword()">Отключить пароль</button>
+                </div>
+                <div class="setting-row"><div><span>Блюр при сворачивании</span></div>
+                    <label class="toggle">
+                        <input type="checkbox" id="toggle-blur" checked onchange="App.toggleBlur(this.checked)">
+                        <span class="slider"></span>
+                    </label>
+                </div>
+                <button class="btn-secondary" onclick="if(window.Storage) Storage.exportDB()">📥 Экспорт бэкапа (Обновление)</button><div style="height:10px;"></div><button class="btn-danger" onclick="App.nukeAll()">💣 Уничтожить все данные</button>
+            </div>
+        </div>
+
+    </div>
+</div>
+
+<!-- ═══════════════ КРУЖОЧЕК ЗАПИСЬ ═══════════════ -->
+<div id="screen-circle" class="screen">
+    <div class="circle-record-wrap">
+        <div class="circle-viewport">
+            <video id="circle-preview-video" autoplay muted playsinline></video>
+            <div class="circle-mask"></div>
+            <div id="circle-progress" class="circle-progress"></div>
+        </div>
+        <p id="circle-timer">0:00</p>
+        <div class="circle-controls">
+            <button class="btn-danger-round" onclick="MediaManager.cancelCircle()">✕</button>
+            <button class="btn-record-circle" id="btn-circle-record"
+                onpointerdown="MediaManager.startCircleRecord(event)"
+                onpointerup="MediaManager.stopCircleRecord(event)"
+                onpointercancel="MediaManager.stopCircleRecord(event)"
+                onpointerleave="MediaManager.stopCircleRecord(event)">
+                ⏺
+            </button>
+            <button class="btn-success-round" onclick="MediaManager.sendCircle()">✓</button>
+        </div>
+    </div>
+</div>
+
+<!-- ЗВОНОК -->
+<div id="screen-call" class="screen"><div class="call-wrap" style="position:relative; width:100%; height:100%; background:#000;"><video id="call-remote-video" autoplay playsinline style="width:100%; height:100%; object-fit:cover;"></video><video id="call-local-video" autoplay playsinline muted style="position:absolute; bottom:120px; right:20px; width:100px; height:150px; border-radius:10px; object-fit:cover; border:2px solid #555; background:#222;"></video><div class="call-controls" style="position:absolute; bottom:30px; left:0; right:0; display:flex; justify-content:center; align-items:center; gap:30px;"><h2 id="call-status" style="position:absolute; top:-60px; text-shadow:1px 1px 3px #000; text-align:center; width:100%;">Звонок...</h2><button class="btn-danger-round" style="width:60px; height:60px; font-size:24px; border-radius:50%;" onclick="if(window.InternetManager) InternetManager.endCall()">📴</button><button id="btn-accept-call" class="btn-success-round hidden" style="width:60px; height:60px; font-size:24px; border-radius:50%;" onclick="if(window.InternetManager) InternetManager.acceptCall()">📞</button></div></div></div>
+<!-- ═══════════════ МОДАЛКИ ═══════════════ -->
+<div id="modal-verify" class="modal hidden">
+    <div class="modal-content">
+        <h3>🔐 Верификация</h3>
+        <p>Убедись что <strong id="verify-peer-name">контакт</strong> видит тот же код:</p>
+        <div class="verify-code" id="verify-code">----</div>
+        <p class="verify-hint">Одинаковые коды = защита от MITM</p>
+        <div class="modal-btns">
+            <button class="btn-success" onclick="BT.confirmVerify(true)">✅ Совпадает</button>
+            <button class="btn-danger-btn" onclick="BT.confirmVerify(false)">❌ Нет</button>
+        </div>
+    </div>
+</div>
+
+<div id="modal-image" class="modal hidden" onclick="this.classList.add('hidden')">
+    <div class="modal-image-wrap">
+        <img id="modal-image-src" src="" alt="">
+    </div>
+</div>
+
+<div id="modal-video" class="modal hidden">
+    <div class="modal-video-wrap">
+        <button class="modal-close" onclick="document.getElementById('modal-video').classList.add('hidden')">✕</button>
+        <video id="modal-video-src" controls playsinline></video>
+    </div>
+</div>
+
+<!-- Блюр оверлей -->
+<div id="blur-overlay" class="blur-overlay hidden">
+    <div class="blur-content">
+        <div class="blur-icon">🔐</div>
+        <p>SecureBT</p>
+        <div id="unlock-password-wrap" class="unlock-password-wrap hidden">
+            <input type="password" id="unlock-password" class="text-input"
+                placeholder="Пароль..."
+                onkeypress="if(event.key==='Enter')App.hideBlur()"
+                autocomplete="current-password">
+            <small id="unlock-password-error"></small>
+        </div>
+        <button onclick="App.hideBlur()">Разблокировать</button>
+    </div>
+</div>
+
+<!-- Тост -->
+<div id="toast" class="toast hidden"></div>
+
+<script src="js-legacy/crypto.js"></script>
+<script src="js-legacy/storage.js"></script>
+<script src="js-legacy/notifications.js"></script>
+<script src="js-legacy/ui.js"></script>
+<script src="js-legacy/ui-media.js"></script>
+<script src="js-legacy/ui-chat.js"></script>
+<script src="js-legacy/media.js"></script>
+<script src="js-legacy/mesh.js"></script>
+<script src="js-legacy/bluetooth.js"></script>
+<script src="js-legacy/internet.js"></script>
+<script src="js-legacy/app.js"></script>
+</body>
+</html>

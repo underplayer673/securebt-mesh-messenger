@@ -1,0 +1,37 @@
+node_modules/
+**/node_modules/
+
+# Build outputs
+dist/
+build/
+**/build/
+**/.gradle/
+**/DerivedData/
+**/Pods/
+**/.idea/
+*.apk
+*.aab
+*.ipa
+
+# Local archives and generated bundles
+*.zip
+*.7z
+*.rar
+REZ/
+
+# Private signing and local machine files
+**/android/release-signing/
+**/*.jks
+**/*.keystore
+**/*.p12
+**/*.pem
+**/android/local.properties
+**/ios/debug.xcconfig
+.env
+*.env
+
+# Local agent/debug files
+НЕ СМОТРЕТЬ/
+Agent.py
+agent_log.txt
+*.log
