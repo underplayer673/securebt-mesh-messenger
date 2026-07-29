@@ -139,7 +139,7 @@ html, body {
     min-width: 100vw;
     min-height: 0;
     background: var(--bg);
-    display: flex;
+    display: none;
     flex-direction: column;
     opacity: 0;
     pointer-events: none;
@@ -149,6 +149,7 @@ html, body {
     overflow: hidden;
 }
 .screen.active {
+    display: flex;
     opacity: 1;
     pointer-events: all;
     transform: translateX(0);
@@ -539,6 +540,7 @@ html, body {
     max-width: 80%;
     display: flex;
     flex-direction: column;
+    flex: 0 0 auto;
     animation: msgIn 0.2s ease;
 }
 .message.out { align-self: flex-end; }
@@ -558,6 +560,14 @@ html, body {
     line-height: 1.45;
     word-break: break-word;
     position: relative;
+    user-select: text;
+    -webkit-user-select: text;
+    -webkit-touch-callout: default;
+}
+.message-bubble * {
+    user-select: text;
+    -webkit-user-select: text;
+    -webkit-touch-callout: default;
 }
 .message.out .message-bubble {
     background: var(--msg-out);
@@ -582,6 +592,32 @@ html, body {
 .message.out .message-time { justify-content: flex-end; }
 
 .msg-status { font-size: 12px; }
+
+.message-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 3px 8px;
+    margin-top: 2px;
+    padding: 0 2px;
+}
+.message.out .message-actions { justify-content: flex-end; }
+.message-action {
+    appearance: none;
+    border: 0;
+    background: none;
+    color: var(--text2);
+    padding: 3px 0;
+    font: inherit;
+    font-size: 10px;
+    line-height: 1.2;
+    cursor: pointer;
+    user-select: none;
+    -webkit-user-select: none;
+    -webkit-touch-callout: none;
+}
+.message-action:active { color: var(--accent); }
+.message-action-delete-local,
+.message-action-delete-all { color: var(--red); }
 
 /* Медиа в сообщениях */
 .msg-image {
@@ -844,11 +880,31 @@ html, body {
     transition: transform 0.1s linear;
 }
 #circle-timer { color: white; font-size: 24px; font-weight: 700; font-family: monospace; }
+.circle-warning {
+    width: min(340px, calc(100vw - 32px));
+    padding: 10px 12px;
+    border: 1px solid rgba(255, 190, 70, 0.55);
+    border-radius: 10px;
+    background: rgba(255, 170, 0, 0.12);
+    color: #ffd27a;
+    font-size: 12px;
+    line-height: 1.4;
+    text-align: center;
+}
 .circle-controls {
     display: flex;
     align-items: center;
     gap: 30px;
 }
+.circle-cancel-btn,
+.circle-send-btn {
+    width: auto !important;
+    min-width: 88px;
+    padding: 0 12px;
+    border-radius: 24px !important;
+    font-size: 12px !important;
+}
+.circle-send-btn:disabled { opacity: 0.45; }
 .btn-danger-round, .btn-success-round {
     width: 54px; height: 54px;
     border-radius: 50%;
@@ -1000,6 +1056,17 @@ code {
 }
 .toggle input:checked + .slider { background: var(--accent); }
 .toggle input:checked + .slider:before { transform: translateX(23px); }
+
+.settings-warning {
+    margin-top: 10px;
+    padding: 11px 12px;
+    border: 1px solid rgba(255, 184, 77, 0.45);
+    border-radius: 10px;
+    background: rgba(255, 152, 0, 0.1);
+    color: #ffc266;
+    font-size: 12px;
+    line-height: 1.4;
+}
 
 /* ═══ BADGES & BUTTONS ═══ */
 .badge-green {

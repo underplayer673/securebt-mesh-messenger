@@ -130,7 +130,8 @@ const MeshRouter = {
 
         // Rate limiting. Media already has its own pacing; dropping chunks here
         // makes a whole photo/video impossible to reassemble.
-        if (type !== 'MEDIA_CHUNK' && type !== 'GROUP_MEDIA_CHUNK' && type !== 'CALL_SIGNAL') {
+        if (type !== 'MEDIA_CHUNK' && type !== 'GROUP_MEDIA_CHUNK' &&
+            type !== 'MEDIA_ACK') {
             const rk = type + (targetNodeId || 'bc');
             const now = Date.now();
             if (this._lastSent[rk] &&
@@ -162,27 +163,32 @@ const MeshRouter = {
     },
 
     async _flood(packet, excludeDeviceId) {
-        let sentAny=false;
+        let sentAny = false;
         if (typeof BT !== 'undefined') {
             const sent = new Set();
-        const promises = [];
+            const promises = [];
 
-        this.neighbors.forEach((deviceId) => {
-            if (deviceId !== excludeDeviceId && !sent.has(deviceId)) {
-                sent.add(deviceId);
-                promises.push(
-                    BT._sendRaw(deviceId, packet).catch(e => {
-                        console.warn('flood send error:', e);
-                        return false;
-                    })
-                );
-            }
-        });
+            this.neighbors.forEach((deviceId) => {
+                if (deviceId !== excludeDeviceId && !sent.has(deviceId) &&
+                    !deviceId.endsWith('_webrtc') && !deviceId.endsWith('_relay')) {
+                    sent.add(deviceId);
+                    promises.push(
+                        BT._sendRaw(deviceId, packet).catch(e => {
+                            console.warn('flood send error:', e);
+                            return false;
+                        })
+                    );
+                }
+            });
 
-        const results = await Promise.allSettled(promises);
-        sentAny = results.some(r => r.status === 'fulfilled' && r.value === true);
+            // Android 8 WebView может не иметь Promise.allSettled.
+            // Каждая задача уже ловит ошибку и возвращает false.
+            const results = await Promise.all(promises);
+            sentAny = results.some(value => value === true);
         }
-        if(typeof InternetManager!=='undefined'&&InternetManager.enabled){if(InternetManager.broadcastRaw(packet))sentAny=true;}
+        if (typeof InternetManager !== 'undefined' && InternetManager.enabled) {
+            if (InternetManager.broadcastRaw(packet, excludeDeviceId)) sentAny = true;
+        }
         return sentAny;
     },
 
@@ -219,25 +225,19 @@ const MeshRouter = {
     },
 
     _forward(packet, fromDeviceId) {
-        if (typeof BT === 'undefined') return;
-
         if (packet.dst) {
             const deviceId = this._resolveDeviceId(packet.dst);
             if (deviceId && deviceId !== fromDeviceId) {
                 if ((deviceId.endsWith('_webrtc') || deviceId.endsWith('_relay')) && typeof InternetManager !== 'undefined') {
                     InternetManager.sendRaw(deviceId.replace('_webrtc','').replace('_relay',''), packet);
-                } else {
+                } else if (typeof BT !== 'undefined') {
                     BT._sendRaw(deviceId, packet).catch(() => {});
                 }
+            } else {
+                this._flood(packet, fromDeviceId).catch(() => {});
             }
         } else {
-            const sent = new Set([fromDeviceId]);
-            this.neighbors.forEach((deviceId) => {
-                if (!sent.has(deviceId)) {
-                    sent.add(deviceId);
-                    BT._sendRaw(deviceId, packet).catch(() => {});
-                }
-            });
+            this._flood(packet, fromDeviceId).catch(() => {});
         }
     },
 

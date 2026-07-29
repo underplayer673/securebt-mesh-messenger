@@ -9,6 +9,10 @@ const BT = {
   _verifyQueue: null,
   _mediaBuffers: {},
   _mbTimers: {},
+  _mediaAckWaiters: {},
+  _receivedMediaAcks: /* @__PURE__ */ new Map(),
+  _mediaCompleteWaiters: {},
+  _completedMediaTransfers: /* @__PURE__ */ new Map(),
   _scanFound: 0,
   _reconnectTimers: {},
   _reconnectAttempts: {},
@@ -17,6 +21,7 @@ const BT = {
   _rawActive: {},
   _disconnectGraceTimers: {},
   _activeTransfers: 0,
+  _backgroundScanning: false,
   MAX_MEDIA_BYTES: 10 * 1024 * 1024,
   MAX_MEDIA_CHUNKS: 4096,
   SERVICE_UUID: "0000fff0-0000-1000-8000-00805f9b34fb",
@@ -137,10 +142,7 @@ const BT = {
           });
         },
         async requestConnectionPriority(deviceId, connectionPriority) {
-          return plugin.requestConnectionPriority({
-            deviceId,
-            connectionPriority
-          });
+          return plugin.requestConnectionPriority({ deviceId, connectionPriority });
         },
         async getMtu(deviceId) {
           const result = await plugin.getMtu({ deviceId });
@@ -178,7 +180,8 @@ const BT = {
       UI.showToast("\u274C Bluetooth \u043D\u0435 \u043F\u043E\u0434\u0434\u0435\u0440\u0436\u0438\u0432\u0430\u0435\u0442\u0441\u044F");
       return;
     }
-    if (!await this._checkRadioState(this.mode !== "classic")) return;
+    const needsLocation = this.mode !== "classic" && this._androidMajor() < 12;
+    if (!await this._checkRadioState(needsLocation)) return;
     const list = document.getElementById("devices-list");
     if (list) list.innerHTML = "";
     this._scanFound = 0;
@@ -187,23 +190,72 @@ const BT = {
     else await this._scanWeb();
   },
   async _backgroundScan() {
-    return;
+    if (!IS_NATIVE || this.mode !== "ble" || this._backgroundScanning) return false;
+    if (!await this._checkRadioState(this._androidMajor() < 12, true)) return false;
+    const candidates = Object.values(UI.contacts || {}).filter((c) => (c == null ? void 0 : c.verified) && c.deviceId && !this.connections[c.deviceId]);
+    if (!candidates.length) return false;
+    const wanted = new Map(candidates.map((c) => [c.deviceId, c]));
+    const BleClient = this._ble();
+    if (!BleClient) return false;
+    this._backgroundScanning = true;
+    let matched = false;
+    try {
+      await BleClient.initialize({ androidNeverForLocation: this._androidMajor() >= 12 });
+      await BleClient.requestLEScan(
+        { services: [this.SERVICE_UUID], allowDuplicates: false },
+        async (result) => {
+          var _a;
+          const deviceId = (_a = result == null ? void 0 : result.device) == null ? void 0 : _a.deviceId;
+          const contact = wanted.get(deviceId);
+          if (!contact || matched || this.connections[deviceId]) return;
+          matched = true;
+          this._pending[deviceId] = {
+            deviceId,
+            name: contact.name || this._scanDeviceName(result, deviceId)
+          };
+          try {
+            await BleClient.stopLEScan();
+          } catch (_) {
+          }
+          await this._connectNative(deviceId, contact.name, {
+            reconnect: true,
+            silent: true
+          });
+        }
+      );
+      setTimeout(async () => {
+        try {
+          await BleClient.stopLEScan();
+        } catch (_) {
+        }
+        this._backgroundScanning = false;
+      }, 6e3);
+      return true;
+    } catch (e) {
+      this._backgroundScanning = false;
+      console.warn("Background reconnect scan failed:", e);
+      return false;
+    }
   },
-  async _checkRadioState(requireLocation = true) {
+  _androidMajor() {
+    const match = navigator.userAgent.match(/Android\s+(\d+)/i);
+    return match ? Number(match[1]) : 99;
+  },
+  async _checkRadioState(requireLocation = true, silent = false) {
     var _a;
     if (!IS_NATIVE || !((_a = window.SecureBTNative) == null ? void 0 : _a.getRadioState)) return true;
     try {
       const state = JSON.parse(window.SecureBTNative.getRadioState());
       if (!state.bluetooth && requireLocation && !state.location) {
-        UI.showToast("\u0412\u043A\u043B\u044E\u0447\u0438\u0442\u0435 \u0433\u0435\u043E\u043B\u043E\u043A\u0430\u0446\u0438\u044E \u0438 Bluetooth");
+        if (!silent) UI.showToast("\u0412\u043A\u043B\u044E\u0447\u0438\u0442\u0435 \u0433\u0435\u043E\u043B\u043E\u043A\u0430\u0446\u0438\u044E \u0438 Bluetooth");
         return false;
       }
       if (!state.bluetooth) {
-        UI.showToast("\u0412\u043A\u043B\u044E\u0447\u0438\u0442\u0435 Bluetooth");
+        if (!silent) UI.showToast("\u0412\u043A\u043B\u044E\u0447\u0438\u0442\u0435 Bluetooth");
         return false;
       }
       if (requireLocation && !state.location) {
-        UI.showToast("\u0412\u043A\u043B\u044E\u0447\u0438\u0442\u0435 \u0433\u0435\u043E\u043B\u043E\u043A\u0430\u0446\u0438\u044E");
+        if (!silent) UI.showToast("\u0412\u043A\u043B\u044E\u0447\u0438\u0442\u0435 \u0433\u0435\u043E\u043B\u043E\u043A\u0430\u0446\u0438\u044E");
         return false;
       }
     } catch (e) {
@@ -327,7 +379,7 @@ const BT = {
         }
         return;
       }
-      await BleClient.initialize({ androidNeverForLocation: false });
+      await BleClient.initialize({ androidNeverForLocation: this._androidMajor() >= 12 });
       await BleClient.requestLEScan(
         { services: [this.SERVICE_UUID], allowDuplicates: false },
         (r) => this._renderNativeDevice(r)
@@ -343,7 +395,7 @@ const BT = {
         }
         try {
           await BleClient.requestLEScan(
-            { allowDuplicates: false, scanMode: 2 },
+            { services: [this.SERVICE_UUID], allowDuplicates: false, scanMode: 2 },
             (r) => this._renderNativeDevice(r)
           );
         } catch (e) {
@@ -454,6 +506,10 @@ const BT = {
         deviceId,
         () => this._onDisconnectNative(deviceId)
       );
+      if (typeof BleClient.requestConnectionPriority === "function") {
+        await BleClient.requestConnectionPriority(deviceId, 1).catch(() => {
+        });
+      }
       await this._tuneBleConnection(BleClient, deviceId);
       await this._waitForGattProfile(BleClient, deviceId);
       await this._startSecureNotifications(
@@ -513,7 +569,7 @@ const BT = {
     let lastError = null;
     for (let attempt = 0; attempt < 7; attempt++) {
       try {
-        if (attempt > 0 && BleClient.discoverServices) {
+        if (BleClient.discoverServices) {
           await BleClient.discoverServices(deviceId).catch(() => {
           });
         }
@@ -762,6 +818,7 @@ const BT = {
       }
       conn.peerId = peerId;
       conn.name = data.name || conn.name || "\u0423\u0441\u0442\u0440\u043E\u0439\u0441\u0442\u0432\u043E";
+      conn.keys = data.keys;
       conn.avatar = data.avatar || conn.avatar || null;
       conn.keyExchangeDone = true;
       await CryptoEngine.importPeerKey(peerId, data.keys);
@@ -778,11 +835,15 @@ const BT = {
         conn.name = saved.name || conn.name;
         conn.avatar = conn.avatar || saved.avatar || null;
         UI.addContact(conn);
-        await this._announceSelf();
+        await this._announceSelf().catch(
+          (e) => console.warn("Reconnect announce failed:", e)
+        );
         if (typeof GroupChat !== "undefined") {
           GroupChat.sendPendingInvitesTo(peerId).catch(() => {
           });
         }
+        this._flushPendingDeletes().catch(() => {
+        });
         UI.showToast("\u2705 " + conn.name + " \u0441\u043D\u043E\u0432\u0430 \u043E\u043D\u043B\u0430\u0439\u043D");
         return;
       }
@@ -791,6 +852,7 @@ const BT = {
     } catch (e) {
       console.error("Key exchange handle error:", e);
       conn.keyExchangeDone = false;
+      conn.keyExchangeAckScheduled = false;
       UI.showToast("\u274C \u041E\u0448\u0438\u0431\u043A\u0430 \u043A\u043B\u044E\u0447\u0435\u0439: " + e.message);
     }
   },
@@ -839,6 +901,8 @@ const BT = {
       } catch (_) {
       }
       UI.addContact(conn);
+      this._flushPendingDeletes().catch(() => {
+      });
       if (typeof GroupChat !== "undefined") {
         GroupChat.sendPendingInvitesTo(conn.peerId).catch(() => {
         });
@@ -846,7 +910,7 @@ const BT = {
       UI.showToast("\u2705 " + conn.name + " \u0432\u0435\u0440\u0438\u0444\u0438\u0446\u0438\u0440\u043E\u0432\u0430\u043D!");
       UI.switchTab("chats");
     } else {
-      UI.showToast("\u274C MITM? \u0421\u043E\u0435\u0434\u0438\u043D\u0435\u043D\u0438\u0435 \u0440\u0430\u0437\u043E\u0440\u0432\u0430\u043D\u043E");
+      UI.showToast("\u041A\u043E\u0434\u044B \u043D\u0435 \u0441\u043E\u0432\u043F\u0430\u043B\u0438. \u0421\u043E\u0435\u0434\u0438\u043D\u0435\u043D\u0438\u0435 \u0440\u0430\u0437\u043E\u0440\u0432\u0430\u043D\u043E \u2014 \u043F\u043E\u0434\u043A\u043B\u044E\u0447\u0438\u0442\u0435\u0441\u044C \u0441\u043D\u043E\u0432\u0430 \u0438 \u0441\u0440\u0430\u0432\u043D\u0438\u0442\u0435 \u043A\u043E\u0434.");
       const dId = conn.deviceId || ((_a = conn.device) == null ? void 0 : _a.id);
       if (dId) {
         this.disconnect(dId);
@@ -859,7 +923,7 @@ const BT = {
     }
   },
   // ─── Отправка сообщений ──────────────────────────────────────
-  async sendMessage(targetPeerId, message, type = "text") {
+  async sendMessage(targetPeerId, message, type = "text", messageId = null) {
     if (!CryptoEngine.sharedSecrets[targetPeerId]) {
       UI.showToast("\u274C \u041D\u0435\u0442 \u043A\u043B\u044E\u0447\u0430 \u0434\u043B\u044F \u044D\u0442\u043E\u0433\u043E \u043A\u043E\u043D\u0442\u0430\u043A\u0442\u0430");
       return false;
@@ -870,18 +934,17 @@ const BT = {
         message,
         false
       );
-      await MeshRouter.sendViaMesh(
+      return await MeshRouter.sendViaMesh(
         "MSG",
-        { payload, type },
+        { payload, type, messageId },
         targetPeerId
       );
-      return true;
     } catch (e) {
       console.error("sendMessage error:", e);
       return false;
     }
   },
-  async sendGroupMessage(groupId, message, type = "text") {
+  async sendGroupMessage(groupId, message, type = "text", messageId = null) {
     if (!CryptoEngine.groupKeys[groupId]) {
       UI.showToast("\u274C \u041D\u0435\u0442 \u0433\u0440\u0443\u043F\u043F\u043E\u0432\u043E\u0433\u043E \u043A\u043B\u044E\u0447\u0430");
       return false;
@@ -895,11 +958,79 @@ const BT = {
         msgStr,
         true
       );
-      await MeshRouter.broadcast("GROUP_MSG", { groupId, payload, type });
-      return true;
+      return await MeshRouter.broadcast(
+        "GROUP_MSG",
+        { groupId, payload, type, messageId }
+      );
     } catch (e) {
       console.error("sendGroupMessage error:", e);
       return false;
+    }
+  },
+  async deleteMessage(chatId, msg, isGroup = false, skipQueue = false) {
+    if (!chatId || !(msg == null ? void 0 : msg.messageId)) return false;
+    try {
+      const body = JSON.stringify({ messageId: msg.messageId });
+      let ok = false;
+      if (isGroup) {
+        if (!CryptoEngine.groupKeys[chatId]) return false;
+        const payload = await CryptoEngine.encrypt(chatId, body, true);
+        ok = await MeshRouter.broadcast("GROUP_DELETE", {
+          groupId: chatId,
+          payload
+        });
+      } else {
+        if (!CryptoEngine.sharedSecrets[chatId]) return false;
+        const payload = await CryptoEngine.encrypt(chatId, body, false);
+        ok = await MeshRouter.sendViaMesh(
+          "DELETE_MSG",
+          { payload },
+          chatId
+        );
+      }
+      if (!ok && !skipQueue) this._queueDelete(chatId, msg.messageId, isGroup);
+      return ok || !skipQueue;
+    } catch (e) {
+      console.warn("Delete message send failed:", e);
+      if (!skipQueue) {
+        this._queueDelete(chatId, msg.messageId, isGroup);
+        return true;
+      }
+      return false;
+    }
+  },
+  _queueDelete(chatId, messageId, isGroup) {
+    try {
+      const key = "sbt_pending_deletes";
+      const list = JSON.parse(localStorage.getItem(key) || "[]");
+      if (!list.some((x) => x.chatId === chatId && x.messageId === messageId)) {
+        list.push({ chatId, messageId, isGroup: !!isGroup });
+      }
+      localStorage.setItem(key, JSON.stringify(list.slice(-100)));
+    } catch (_) {
+    }
+  },
+  async _flushPendingDeletes() {
+    const key = "sbt_pending_deletes";
+    let list = [];
+    try {
+      list = JSON.parse(localStorage.getItem(key) || "[]");
+    } catch (_) {
+    }
+    if (!Array.isArray(list) || !list.length) return;
+    const keep = [];
+    for (const item of list) {
+      const ok = await this.deleteMessage(
+        item.chatId,
+        { messageId: item.messageId },
+        !!item.isGroup,
+        true
+      );
+      if (!ok) keep.push(item);
+    }
+    try {
+      localStorage.setItem(key, JSON.stringify(keep));
+    } catch (_) {
     }
   },
   // ─── Медиа чанками ───────────────────────────────────────────
@@ -912,7 +1043,7 @@ const BT = {
       UI.showToast("\u274C \u041C\u0435\u0434\u0438\u0430 \u0441\u043B\u0438\u0448\u043A\u043E\u043C \u0431\u043E\u043B\u044C\u0448\u043E\u0435 (\u043C\u0430\u043A\u0441. 10MB)");
       return false;
     }
-    const MAX_CHUNK = 1e3;
+    const MAX_CHUNK = type === "voice" ? 6e3 : 8e3;
     const b64 = await this._blobToBase64(blob);
     const total = Math.ceil(b64.length / MAX_CHUNK);
     if (total > this.MAX_MEDIA_CHUNKS) {
@@ -924,7 +1055,8 @@ const BT = {
       mime: blob.type || "",
       name: meta.name || null,
       size: meta.size || blob.size || null,
-      duration: meta.duration || null
+      duration: meta.duration || null,
+      messageId: meta.messageId || null
     };
     UI.showToast("\u{1F4E4} \u041E\u0442\u043F\u0440\u0430\u0432\u043A\u0430 \u0432 \u0433\u0440\u0443\u043F\u043F\u0443 (0/".concat(total, ")..."));
     this._activeTransfers++;
@@ -943,7 +1075,7 @@ const BT = {
             info
           })
         );
-        await new Promise((r) => setTimeout(r, 240));
+        await new Promise((r) => setTimeout(r, 8));
         if (i % 5 === 0 || i === total - 1) {
           UI.showToast("\u{1F4E4} \u041E\u0442\u043F\u0440\u0430\u0432\u043A\u0430 \u0432 \u0433\u0440\u0443\u043F\u043F\u0443 (".concat(i + 1, "/").concat(total, ")..."));
         }
@@ -955,6 +1087,7 @@ const BT = {
     return true;
   },
   async sendMedia(targetPeerId, blob, type, meta = {}) {
+    var _a;
     if (!CryptoEngine.sharedSecrets[targetPeerId]) {
       UI.showToast("\u274C \u041D\u0435\u0442 \u043A\u043B\u044E\u0447\u0430 \u0448\u0438\u0444\u0440\u043E\u0432\u0430\u043D\u0438\u044F");
       return false;
@@ -963,7 +1096,9 @@ const BT = {
       UI.showToast("\u274C \u041C\u0435\u0434\u0438\u0430 \u0441\u043B\u0438\u0448\u043A\u043E\u043C \u0431\u043E\u043B\u044C\u0448\u043E\u0435 (\u043C\u0430\u043A\u0441. 10MB)");
       return false;
     }
-    const MAX_CHUNK = 1e3;
+    const routeDeviceId = MeshRouter._resolveDeviceId(targetPeerId);
+    const serverPath = !!((_a = this.connections[routeDeviceId]) == null ? void 0 : _a.isServer);
+    const MAX_CHUNK = serverPath ? 1800 : type === "voice" ? 6e3 : 8e3;
     const b64 = await this._blobToBase64(blob);
     const total = Math.ceil(b64.length / MAX_CHUNK);
     if (total > this.MAX_MEDIA_CHUNKS) {
@@ -975,28 +1110,47 @@ const BT = {
       mime: blob.type || "",
       name: meta.name || null,
       size: meta.size || blob.size || null,
-      duration: meta.duration || null
+      duration: meta.duration || null,
+      messageId: meta.messageId || null
     };
     UI.showToast("\u{1F4E4} \u041E\u0442\u043F\u0440\u0430\u0432\u043A\u0430 (0/".concat(total, ")..."));
     this._activeTransfers++;
+    let lastChunkData = null;
     try {
       for (let i = 0; i < total; i++) {
         const chunk = b64.slice(i * MAX_CHUNK, (i + 1) * MAX_CHUNK);
         const payload = await CryptoEngine.encrypt(targetPeerId, chunk, false);
-        await this._sendMediaChunkWithRetry(
-          () => MeshRouter.sendViaMesh("MEDIA_CHUNK", {
-            transferId,
-            index: i,
-            total,
-            type,
-            payload,
-            info
-          }, targetPeerId)
-        );
-        await new Promise((r) => setTimeout(r, 240));
+        lastChunkData = {
+          transferId,
+          index: i,
+          total,
+          type,
+          payload,
+          info
+        };
+        await this._sendDirectMediaChunkWithAck(targetPeerId, lastChunkData);
+        await new Promise((r) => setTimeout(r, 8));
         if (i % 5 === 0 || i === total - 1) {
           UI.showToast("\u{1F4E4} \u041E\u0442\u043F\u0440\u0430\u0432\u043A\u0430 (".concat(i + 1, "/").concat(total, ")..."));
         }
+      }
+      let completed = false;
+      const completeTimeout = serverPath ? 45e3 : 2e4;
+      for (let attempt = 0; attempt < 3 && !completed; attempt++) {
+        completed = await this._waitForMediaComplete(
+          targetPeerId,
+          transferId,
+          completeTimeout
+        );
+        if (!completed && lastChunkData) {
+          await this._sendDirectMediaChunkWithAck(
+            targetPeerId,
+            lastChunkData
+          );
+        }
+      }
+      if (!completed) {
+        throw new Error("\u041F\u043E\u043B\u0443\u0447\u0430\u0442\u0435\u043B\u044C \u043D\u0435 \u0441\u043C\u043E\u0433 \u0441\u043E\u0431\u0440\u0430\u0442\u044C \u043C\u0435\u0434\u0438\u0430");
       }
     } finally {
       this._activeTransfers = Math.max(0, this._activeTransfers - 1);
@@ -1016,6 +1170,178 @@ const BT = {
       await new Promise((r) => setTimeout(r, 300 + attempt * 350));
     }
     throw new Error("Media chunk send failed: \u043D\u0435\u0442 \u0441\u0442\u0430\u0431\u0438\u043B\u044C\u043D\u043E\u0439 \u0441\u0432\u044F\u0437\u0438");
+  },
+  _mediaAckKey(peerId, transferId, index) {
+    return "".concat(peerId, ":").concat(transferId, ":").concat(index);
+  },
+  _resolveMediaAck(peerId, transferId, index) {
+    const key = this._mediaAckKey(peerId, transferId, index);
+    const waiter = this._mediaAckWaiters[key];
+    if (!waiter) return false;
+    clearTimeout(waiter.timer);
+    delete this._mediaAckWaiters[key];
+    waiter.resolve(true);
+    return true;
+  },
+  async _sendDirectMediaChunkWithAck(peerId, data) {
+    var _a;
+    const key = this._mediaAckKey(peerId, data.transferId, data.index);
+    const routeDeviceId = MeshRouter._resolveDeviceId(peerId);
+    const ackTimeout = ((_a = this.connections[routeDeviceId]) == null ? void 0 : _a.isServer) ? 3e4 : 12e3;
+    for (let attempt = 0; attempt < 4; attempt++) {
+      const ackPromise = new Promise((resolve) => {
+        const old = this._mediaAckWaiters[key];
+        if (old) {
+          clearTimeout(old.timer);
+          old.resolve(false);
+        }
+        const timer = setTimeout(() => {
+          var _a2;
+          if (((_a2 = this._mediaAckWaiters[key]) == null ? void 0 : _a2.timer) === timer) {
+            delete this._mediaAckWaiters[key];
+          }
+          resolve(false);
+        }, ackTimeout);
+        this._mediaAckWaiters[key] = { resolve, timer };
+      });
+      let sent = false;
+      try {
+        sent = await MeshRouter.sendViaMesh("MEDIA_CHUNK", data, peerId);
+      } catch (e) {
+        console.warn("media send failed:", e);
+      }
+      if (!sent) {
+        const waiter = this._mediaAckWaiters[key];
+        if (waiter) {
+          clearTimeout(waiter.timer);
+          delete this._mediaAckWaiters[key];
+          waiter.resolve(false);
+        }
+      }
+      if (await ackPromise) return true;
+      await new Promise((r) => setTimeout(r, 250 + attempt * 350));
+    }
+    throw new Error("\u041C\u0435\u0434\u0438\u0430 \u043D\u0435 \u043F\u043E\u0434\u0442\u0432\u0435\u0440\u0436\u0434\u0435\u043D\u043E \u043F\u043E\u043B\u0443\u0447\u0430\u0442\u0435\u043B\u0435\u043C");
+  },
+  async _sendMediaAck(peerId, transferId, index) {
+    if (!peerId || !transferId || !Number.isInteger(index)) return false;
+    try {
+      return await MeshRouter.sendViaMesh(
+        "MEDIA_ACK",
+        { transferId, index },
+        peerId
+      );
+    } catch (_) {
+      return false;
+    }
+  },
+  _rememberCompletedMedia(peerId, transferId) {
+    const key = "".concat(peerId, ":").concat(transferId);
+    this._completedMediaTransfers.set(key, Date.now());
+    if (this._completedMediaTransfers.size > 600) {
+      const cutoff = Date.now() - 6e5;
+      for (const [itemKey, ts] of this._completedMediaTransfers) {
+        if (ts < cutoff || this._completedMediaTransfers.size > 500) {
+          this._completedMediaTransfers.delete(itemKey);
+        }
+      }
+    }
+  },
+  _resolveMediaComplete(peerId, transferId) {
+    const key = "".concat(peerId, ":").concat(transferId);
+    this._rememberCompletedMedia(peerId, transferId);
+    const waiter = this._mediaCompleteWaiters[key];
+    if (!waiter) return false;
+    clearTimeout(waiter.timer);
+    delete this._mediaCompleteWaiters[key];
+    waiter.resolve(true);
+    return true;
+  },
+  _waitForMediaComplete(peerId, transferId, timeoutMs) {
+    const key = "".concat(peerId, ":").concat(transferId);
+    if (this._completedMediaTransfers.has(key)) {
+      return Promise.resolve(true);
+    }
+    return new Promise((resolve) => {
+      const old = this._mediaCompleteWaiters[key];
+      if (old) {
+        clearTimeout(old.timer);
+        old.resolve(false);
+      }
+      const timer = setTimeout(() => {
+        var _a;
+        if (((_a = this._mediaCompleteWaiters[key]) == null ? void 0 : _a.timer) === timer) {
+          delete this._mediaCompleteWaiters[key];
+        }
+        resolve(false);
+      }, timeoutMs);
+      this._mediaCompleteWaiters[key] = { resolve, timer };
+    });
+  },
+  async _sendMediaComplete(peerId, transferId) {
+    try {
+      return await MeshRouter.sendViaMesh(
+        "MEDIA_COMPLETE",
+        { transferId },
+        peerId
+      );
+    } catch (_) {
+      return false;
+    }
+  },
+  async _finalizeDirectMediaTransfer(transferId, xfer) {
+    var _a, _b, _c, _d, _e, _f;
+    if (!xfer || xfer.finalizing || xfer.received !== xfer.total) return false;
+    xfer.finalizing = true;
+    try {
+      const fullB64 = xfer.chunks.join("");
+      if (fullB64.length > Math.ceil(this.MAX_MEDIA_BYTES * 4 / 3) + 64) {
+        throw new Error("\u041C\u0435\u0434\u0438\u0430 \u043F\u0440\u0435\u0432\u044B\u0448\u0430\u0435\u0442 \u043B\u0438\u043C\u0438\u0442");
+      }
+      const binary = atob(fullB64);
+      const bytes = new Uint8Array(binary.length);
+      for (let i = 0; i < binary.length; i++) {
+        bytes[i] = binary.charCodeAt(i);
+      }
+      const blob = new Blob([bytes], { type: ((_a = xfer.info) == null ? void 0 : _a.mime) || "" });
+      const blobUrl = ChatUI._createBlobUrl(blob);
+      await ChatUI.receiveMessage(
+        xfer.peerId,
+        {
+          blob,
+          blobUrl,
+          type: xfer.type,
+          mime: ((_b = xfer.info) == null ? void 0 : _b.mime) || blob.type || "",
+          duration: ((_c = xfer.info) == null ? void 0 : _c.duration) || null,
+          fileName: ((_d = xfer.info) == null ? void 0 : _d.name) || null,
+          fileSize: ((_e = xfer.info) == null ? void 0 : _e.size) || bytes.length,
+          messageId: ((_f = xfer.info) == null ? void 0 : _f.messageId) || null
+        },
+        xfer.type
+      );
+      clearTimeout(this._mbTimers[transferId]);
+      delete this._mbTimers[transferId];
+      delete this._mediaBuffers[transferId];
+      this._rememberCompletedMedia(xfer.peerId, transferId);
+      await this._sendMediaComplete(xfer.peerId, transferId);
+      return true;
+    } catch (e) {
+      xfer.finalizing = false;
+      console.error("MEDIA finalize error:", e);
+      return false;
+    }
+  },
+  _rememberReceivedMedia(peerId, transferId, index) {
+    const key = this._mediaAckKey(peerId, transferId, index);
+    this._receivedMediaAcks.set(key, Date.now());
+    if (this._receivedMediaAcks.size > 1200) {
+      const cutoff = Date.now() - 6e5;
+      for (const [itemKey, ts] of this._receivedMediaAcks) {
+        if (ts < cutoff || this._receivedMediaAcks.size > 1e3) {
+          this._receivedMediaAcks.delete(itemKey);
+        }
+      }
+    }
   },
   async _sendRaw(deviceId, data) {
     if (!deviceId) return false;
@@ -1050,14 +1376,18 @@ const BT = {
     var _a, _b;
     const conn = this.connections[deviceId];
     if (!conn) return false;
-    const json = JSON.stringify(data);
+    const json = JSON.stringify(data).replace(
+      /[\u007f-\uffff]/g,
+      (ch) => "\\u" + ch.charCodeAt(0).toString(16).padStart(4, "0")
+    );
     const bytes = new TextEncoder().encode(json);
     const isMediaPacket = (data == null ? void 0 : data.type) === "MEDIA_CHUNK" || (data == null ? void 0 : data.type) === "GROUP_MEDIA_CHUNK";
-    const CHUNK = isMediaPacket ? 180 : 240;
-    const BLE_DELAY = isMediaPacket ? 45 : 25;
+    const CHUNK = isMediaPacket ? 480 : 240;
+    const BLE_DELAY = isMediaPacket ? 2 : 12;
     if (conn.isServer && ((_a = window.SecureBTNative) == null ? void 0 : _a.sendToDevice)) {
       try {
-        return window.SecureBTNative.sendToDevice(deviceId, json) !== false;
+        const framed = "" + json + "";
+        return window.SecureBTNative.sendToDevice(deviceId, framed) !== false;
       } catch (e) {
         console.error("Native GATT server send error:", e);
         return false;
@@ -1138,6 +1468,23 @@ const BT = {
       conn.buffer = "";
       return null;
     }
+    const FRAME = "";
+    while (conn.buffer.includes(FRAME)) {
+      const first = conn.buffer.indexOf(FRAME);
+      if (first > 0) conn.buffer = conn.buffer.slice(first);
+      const end = conn.buffer.indexOf(FRAME, 1);
+      if (end < 0) return null;
+      const framedJson = conn.buffer.slice(1, end);
+      conn.buffer = conn.buffer.slice(end);
+      if (!framedJson) {
+        continue;
+      }
+      try {
+        return JSON.parse(framedJson);
+      } catch (_) {
+        continue;
+      }
+    }
     let depth = 0, inStr = false, esc = false, start = -1;
     for (let i = 0; i < conn.buffer.length; i++) {
       const ch = conn.buffer[i];
@@ -1162,7 +1509,7 @@ const BT = {
         depth--;
         if (depth === 0) {
           const s = conn.buffer.slice(start, i + 1);
-          conn.buffer = conn.buffer.slice(i + 1).trimStart();
+          conn.buffer = conn.buffer.slice(i + 1).replace(/^\s+/, "");
           try {
             return JSON.parse(s);
           } catch (_) {
@@ -1209,7 +1556,7 @@ const BT = {
   },
   // ─── Обработка пакетов ───────────────────────────────────────
   async _processPacket(packet, fromDeviceId) {
-    var _a, _b, _c, _d, _e, _f, _g, _h, _i, _j, _k, _l, _m, _n, _o, _p;
+    var _a, _b, _c, _d, _e, _f, _g, _h, _i, _j, _k, _l, _m, _n, _o, _p, _q;
     if (!(packet == null ? void 0 : packet.type)) return;
     switch (packet.type) {
       case "KEY_EXCHANGE":
@@ -1235,7 +1582,7 @@ const BT = {
             UI.addContact({
               ...UI.contacts[nodeId],
               name: name || UI.contacts[nodeId].name,
-              avatar: avatar || UI.contacts[nodeId].avatar,
+              avatar: Object.prototype.hasOwnProperty.call(packet.data || {}, "avatar") ? avatar : UI.contacts[nodeId].avatar,
               verified: UI.contacts[nodeId].verified,
               online: true
             });
@@ -1256,7 +1603,7 @@ const BT = {
           break;
         }
         try {
-          const { payload, type } = packet.data;
+          const { payload, type, messageId } = packet.data;
           if (type === "text") {
             const text = await CryptoEngine.decryptText(
               peerId,
@@ -1264,7 +1611,7 @@ const BT = {
               false
             );
             this._confirmAuthenticatedRoute(packet, fromDeviceId);
-            ChatUI.receiveMessage(peerId, text, "text");
+            ChatUI.receiveMessage(peerId, text, "text", { messageId });
           } else {
             const buf = await CryptoEngine.decrypt(
               peerId,
@@ -1272,28 +1619,30 @@ const BT = {
               false
             );
             this._confirmAuthenticatedRoute(packet, fromDeviceId);
-            ChatUI.receiveMessage(peerId, { buf, type }, type);
+            ChatUI.receiveMessage(peerId, { buf, type, messageId }, type);
           }
         } catch (e) {
           console.error("MSG decrypt error:", e);
-          if (e.message.includes("MITM") || e.message.includes("Replay")) {
-            UI.showToast("\u26A0\uFE0F " + e.message);
+          if (e.message.includes("Replay")) {
+            console.warn("Duplicate encrypted packet ignored:", peerId);
+          } else {
+            UI.showToast("\u26A0\uFE0F \u041D\u0435 \u0443\u0434\u0430\u043B\u043E\u0441\u044C \u043F\u0440\u043E\u0432\u0435\u0440\u0438\u0442\u044C \u0441\u043E\u043E\u0431\u0449\u0435\u043D\u0438\u0435. \u041F\u0435\u0440\u0435\u043F\u043E\u0434\u043A\u043B\u044E\u0447\u0438\u0442\u0435\u0441\u044C \u043A \u043A\u043E\u043D\u0442\u0430\u043A\u0442\u0443.");
           }
         }
         break;
       }
       case "GROUP_MSG": {
-        const { groupId, payload, type } = packet.data || {};
+        const { groupId, payload, type, messageId } = packet.data || {};
         const sender = packet.src;
         if (!groupId || !sender) break;
         if (!CryptoEngine.groupKeys[groupId]) break;
-        if (sender !== App.myId && !((_c = UI.contacts[sender]) == null ? void 0 : _c.verified)) {
-          console.warn("GROUP_MSG \u043E\u0442 \u043D\u0435\u0432\u0435\u0440\u0438\u0444\u0438\u0446\u0438\u0440\u043E\u0432\u0430\u043D\u043D\u043E\u0433\u043E \u043F\u0438\u0440\u0430:", sender);
-          break;
-        }
         const grp = UI.groups[groupId];
         if ((grp == null ? void 0 : grp.members) && !grp.members.includes(sender)) {
           console.warn("GROUP_MSG \u043E\u0442 \u043D\u0435-\u0443\u0447\u0430\u0441\u0442\u043D\u0438\u043A\u0430:", sender);
+          break;
+        }
+        if (!((_c = CryptoEngine.publicKeys[sender]) == null ? void 0 : _c.ecdsa)) {
+          console.warn("GROUP_MSG: \u043D\u0435\u0442 \u043A\u043B\u044E\u0447\u0430 \u043F\u043E\u0434\u043F\u0438\u0441\u0438 \u0443\u0447\u0430\u0441\u0442\u043D\u0438\u043A\u0430:", sender);
           break;
         }
         try {
@@ -1305,7 +1654,13 @@ const BT = {
               sender
             );
             this._confirmAuthenticatedRoute(packet, fromDeviceId);
-            GroupChat.receiveMessage(groupId, sender, text, "text");
+            GroupChat.receiveMessage(
+              groupId,
+              sender,
+              text,
+              "text",
+              { messageId }
+            );
           } else {
             const buf = await CryptoEngine.decrypt(
               groupId,
@@ -1317,7 +1672,7 @@ const BT = {
             GroupChat.receiveMessage(
               groupId,
               sender,
-              { buf, type },
+              { buf, type, messageId },
               type
             );
           }
@@ -1368,6 +1723,22 @@ const BT = {
         }
         break;
       }
+      case "MEDIA_ACK": {
+        const peerId = packet.src;
+        const { transferId, index } = packet.data || {};
+        if (!peerId || !((_e = UI.contacts[peerId]) == null ? void 0 : _e.verified) || !transferId || !Number.isInteger(index)) break;
+        this._confirmAuthenticatedRoute(packet, fromDeviceId);
+        this._resolveMediaAck(peerId, transferId, index);
+        break;
+      }
+      case "MEDIA_COMPLETE": {
+        const peerId = packet.src;
+        const { transferId } = packet.data || {};
+        if (!peerId || !((_f = UI.contacts[peerId]) == null ? void 0 : _f.verified) || !transferId) break;
+        this._confirmAuthenticatedRoute(packet, fromDeviceId);
+        this._resolveMediaComplete(peerId, transferId);
+        break;
+      }
       case "MEDIA_CHUNK": {
         const {
           transferId,
@@ -1380,12 +1751,25 @@ const BT = {
         const peerId = packet.src;
         if (!transferId || !peerId) break;
         if (!CryptoEngine.sharedSecrets[peerId]) break;
-        if (!((_e = UI.contacts[peerId]) == null ? void 0 : _e.verified)) break;
+        if (!((_g = UI.contacts[peerId]) == null ? void 0 : _g.verified)) break;
         if (typeof index !== "number" || typeof total !== "number") break;
         if (!Number.isInteger(index) || !Number.isInteger(total)) break;
         if (index < 0 || total <= 0 || index >= total) break;
         if (total > this.MAX_MEDIA_CHUNKS) {
           console.warn("MEDIA_CHUNK \u043E\u0442\u043A\u043B\u043E\u043D\u0451\u043D: \u0441\u043B\u0438\u0448\u043A\u043E\u043C \u043C\u043D\u043E\u0433\u043E \u0447\u0430\u0441\u0442\u0435\u0439");
+          break;
+        }
+        const receiptKey = this._mediaAckKey(peerId, transferId, index);
+        if (this._receivedMediaAcks.has(receiptKey)) {
+          await this._sendMediaAck(peerId, transferId, index);
+          if (this._completedMediaTransfers.has("".concat(peerId, ":").concat(transferId))) {
+            await this._sendMediaComplete(peerId, transferId);
+          } else {
+            const pending = this._mediaBuffers[transferId];
+            if ((pending == null ? void 0 : pending.received) === (pending == null ? void 0 : pending.total)) {
+              await this._finalizeDirectMediaTransfer(transferId, pending);
+            }
+          }
           break;
         }
         if (!this._mediaBuffers[transferId]) {
@@ -1404,7 +1788,13 @@ const BT = {
         }
         const xfer = this._mediaBuffers[transferId];
         if (xfer.peerId !== peerId || xfer.total !== total) break;
-        if (xfer.chunks[index] !== null) break;
+        if (xfer.chunks[index] !== null) {
+          await this._sendMediaAck(peerId, transferId, index);
+          if (xfer.received === xfer.total) {
+            await this._finalizeDirectMediaTransfer(transferId, xfer);
+          }
+          break;
+        }
         try {
           const chunk = await CryptoEngine.decryptText(
             peerId,
@@ -1414,37 +1804,10 @@ const BT = {
           this._confirmAuthenticatedRoute(packet, fromDeviceId);
           xfer.chunks[index] = chunk;
           xfer.received++;
+          this._rememberReceivedMedia(peerId, transferId, index);
+          await this._sendMediaAck(peerId, transferId, index);
           if (xfer.received === xfer.total) {
-            clearTimeout(this._mbTimers[transferId]);
-            delete this._mbTimers[transferId];
-            delete this._mediaBuffers[transferId];
-            const fullB64 = xfer.chunks.join("");
-            if (fullB64.length > Math.ceil(this.MAX_MEDIA_BYTES * 4 / 3) + 64) {
-              throw new Error("\u041C\u0435\u0434\u0438\u0430 \u043F\u0440\u0435\u0432\u044B\u0448\u0430\u0435\u0442 \u043B\u0438\u043C\u0438\u0442");
-            }
-            const binary = atob(fullB64);
-            const bytes = new Uint8Array(binary.length);
-            for (let i = 0; i < binary.length; i++) {
-              bytes[i] = binary.charCodeAt(i);
-            }
-            const blob = new Blob(
-              [bytes],
-              { type: ((_f = xfer.info) == null ? void 0 : _f.mime) || "" }
-            );
-            const blobUrl = ChatUI._createBlobUrl(blob);
-            ChatUI.receiveMessage(
-              peerId,
-              {
-                blob,
-                blobUrl,
-                type: xfer.type,
-                mime: ((_g = xfer.info) == null ? void 0 : _g.mime) || blob.type || "",
-                duration: ((_h = xfer.info) == null ? void 0 : _h.duration) || null,
-                fileName: ((_i = xfer.info) == null ? void 0 : _i.name) || null,
-                fileSize: ((_j = xfer.info) == null ? void 0 : _j.size) || bytes.length
-              },
-              xfer.type
-            );
+            await this._finalizeDirectMediaTransfer(transferId, xfer);
           }
         } catch (e) {
           console.error("MEDIA_CHUNK error:", e);
@@ -1464,9 +1827,9 @@ const BT = {
         const sender = packet.src;
         if (!groupId || !transferId || !sender) break;
         if (!CryptoEngine.groupKeys[groupId]) break;
-        if (sender !== App.myId && !((_k = UI.contacts[sender]) == null ? void 0 : _k.verified)) break;
         const grp = UI.groups[groupId];
         if ((grp == null ? void 0 : grp.members) && !grp.members.includes(sender)) break;
+        if (!((_h = CryptoEngine.publicKeys[sender]) == null ? void 0 : _h.ecdsa)) break;
         if (typeof index !== "number" || typeof total !== "number") break;
         if (!Number.isInteger(index) || !Number.isInteger(total)) break;
         if (index < 0 || total <= 0 || index >= total) break;
@@ -1515,7 +1878,7 @@ const BT = {
             }
             const blob = new Blob(
               [bytes],
-              { type: ((_l = xfer.info) == null ? void 0 : _l.mime) || "" }
+              { type: ((_i = xfer.info) == null ? void 0 : _i.mime) || "" }
             );
             const blobUrl = ChatUI._createBlobUrl(blob);
             GroupChat.receiveMessage(
@@ -1525,10 +1888,11 @@ const BT = {
                 blob,
                 blobUrl,
                 type: xfer.type,
-                mime: ((_m = xfer.info) == null ? void 0 : _m.mime) || blob.type || "",
-                duration: ((_n = xfer.info) == null ? void 0 : _n.duration) || null,
-                fileName: ((_o = xfer.info) == null ? void 0 : _o.name) || null,
-                fileSize: ((_p = xfer.info) == null ? void 0 : _p.size) || bytes.length
+                mime: ((_j = xfer.info) == null ? void 0 : _j.mime) || blob.type || "",
+                duration: ((_k = xfer.info) == null ? void 0 : _k.duration) || null,
+                fileName: ((_l = xfer.info) == null ? void 0 : _l.name) || null,
+                fileSize: ((_m = xfer.info) == null ? void 0 : _m.size) || bytes.length,
+                messageId: ((_n = xfer.info) == null ? void 0 : _n.messageId) || null
               },
               xfer.type
             );
@@ -1538,25 +1902,49 @@ const BT = {
         }
         break;
       }
-      case "TYPING":
-        if (packet.src) ChatUI.showTyping(packet.src);
-        break;
-      case "CALL_SIGNAL": {
+      case "DELETE_MSG": {
         const peerId = packet.src;
         const { payload } = packet.data || {};
-        if (!peerId || !payload || !CryptoEngine.sharedSecrets[peerId]) break;
+        if (!peerId || !payload || !((_o = UI.contacts[peerId]) == null ? void 0 : _o.verified) || !CryptoEngine.sharedSecrets[peerId]) break;
         try {
-          const text = await CryptoEngine.decryptText(peerId, payload, false);
-          const msg = JSON.parse(text);
-          this._confirmAuthenticatedRoute(packet, fromDeviceId);
-          if (typeof InternetManager !== "undefined") {
-            await InternetManager.handleCallMsg(peerId, msg);
+          const data = JSON.parse(await CryptoEngine.decryptText(
+            peerId,
+            payload,
+            false
+          ));
+          if (data == null ? void 0 : data.messageId) {
+            this._confirmAuthenticatedRoute(packet, fromDeviceId);
+            await ChatUI.applyRemoteDelete(peerId, data.messageId, peerId);
           }
         } catch (e) {
-          console.error("CALL_SIGNAL error:", e);
+          console.warn("DELETE_MSG rejected:", e);
         }
         break;
       }
+      case "GROUP_DELETE": {
+        const sender = packet.src;
+        const { groupId, payload } = packet.data || {};
+        const group = UI.groups[groupId];
+        if (!sender || !groupId || !payload || !group || !((_p = group.members) == null ? void 0 : _p.includes(sender)) || !CryptoEngine.groupKeys[groupId] || !((_q = CryptoEngine.publicKeys[sender]) == null ? void 0 : _q.ecdsa)) break;
+        try {
+          const data = JSON.parse(await CryptoEngine.decryptText(
+            groupId,
+            payload,
+            true,
+            sender
+          ));
+          if (data == null ? void 0 : data.messageId) {
+            this._confirmAuthenticatedRoute(packet, fromDeviceId);
+            await ChatUI.applyRemoteDelete(groupId, data.messageId, sender);
+          }
+        } catch (e) {
+          console.warn("GROUP_DELETE rejected:", e);
+        }
+        break;
+      }
+      case "TYPING":
+        if (packet.src) ChatUI.showTyping(packet.src);
+        break;
       default:
         console.log("\u041D\u0435\u0438\u0437\u0432\u0435\u0441\u0442\u043D\u044B\u0439 \u043F\u0430\u043A\u0435\u0442:", packet.type);
     }
@@ -1592,13 +1980,20 @@ const BT = {
       }, this._activeTransfers > 0 ? 4500 : 1800);
       return;
     }
-    const pfs = (_a = document.getElementById("toggle-pfs")) == null ? void 0 : _a.checked;
-    if (manual && pfs && conn.peerId) CryptoEngine.clearPeer(conn.peerId);
-    if (conn.peerId) MeshRouter.removeNeighbor(conn.peerId);
-    UI.onDisconnect(conn);
     delete this.connections[deviceId];
+    const alternate = conn.peerId && Object.values(this.connections).find(
+      (other) => other !== conn && other.peerId === conn.peerId && other.keyExchangeDone
+    );
+    const pfs = (_a = document.getElementById("toggle-pfs")) == null ? void 0 : _a.checked;
+    if (!alternate) {
+      if (manual && pfs && conn.peerId) CryptoEngine.clearPeer(conn.peerId);
+      if (conn.peerId) MeshRouter.removeNeighbor(conn.peerId);
+      UI.onDisconnect(conn);
+    } else if (conn.peerId) {
+      MeshRouter.addNeighbor(conn.peerId, alternate.deviceId || alternate.id);
+    }
     UI.showToast("\u{1F4F4} " + (conn.name || displayName) + (manual ? " \u043E\u0442\u043A\u043B\u044E\u0447\u0438\u043B\u0441\u044F" : " \u0432\u043D\u0435 \u0441\u0432\u044F\u0437\u0438, \u043F\u0440\u043E\u0431\u0443\u044E \u0432\u043E\u0441\u0441\u0442\u0430\u043D\u043E\u0432\u0438\u0442\u044C"));
-    if (!manual) this._scheduleReconnect(deviceId, conn);
+    if (!manual && !conn.isServer) this._scheduleReconnect(deviceId, conn);
     delete this._manualDisconnects[deviceId];
   },
   disconnect(deviceId) {
@@ -1695,6 +2090,8 @@ window.NativeEvents = {
   onBluetoothReady() {
     console.log("\u2705 BT \u0433\u043E\u0442\u043E\u0432");
     if (typeof UI !== "undefined") UI.showToast("\u2705 Bluetooth \u0430\u043A\u0442\u0438\u0432\u0435\u043D");
+    if (typeof BT !== "undefined") BT._backgroundScan().catch(() => {
+    });
   },
   onBluetoothDisabled() {
     if (typeof BT !== "undefined") BT._checkRadioState();
@@ -1718,24 +2115,26 @@ window.NativeEvents = {
     if (!(data == null ? void 0 : data.deviceId)) return;
     console.log("\u{1F4F1} \u041F\u043E\u0434\u043A\u043B\u044E\u0447\u0438\u043B\u043E\u0441\u044C:", data.deviceId);
     const existing = BT.connections[data.deviceId] || {};
+    const freshTransport = !data.snapshot;
     BT.connections[data.deviceId] = {
       ...existing,
       deviceId: data.deviceId,
       name: data.name || existing.name || "\u0423\u0441\u0442\u0440\u043E\u0439\u0441\u0442\u0432\u043E",
-      peerId: existing.peerId || null,
-      verified: !!existing.verified,
-      buffer: existing.buffer || "",
+      peerId: freshTransport ? null : existing.peerId || null,
+      verified: freshTransport ? false : !!existing.verified,
+      buffer: freshTransport ? "" : existing.buffer || "",
       isNative: true,
       isClassic: !!data.classic,
       isServer: !data.classic,
-      keyExchangeSent: !!existing.keyExchangeSent,
-      keyExchangeDone: !!existing.keyExchangeDone
+      keyExchangeSent: freshTransport ? false : !!existing.keyExchangeSent,
+      keyExchangeDone: freshTransport ? false : !!existing.keyExchangeDone,
+      keyExchangeAckScheduled: freshTransport ? false : !!existing.keyExchangeAckScheduled
     };
     BT._clearDisconnectGrace(data.deviceId);
     BT._exchangeKeys(data.deviceId).catch(
       (e) => console.error("Native key exchange error:", e)
     );
-    if (typeof UI !== "undefined")
+    if (!data.snapshot && typeof UI !== "undefined")
       UI.showToast("\u{1F4F1} \u041F\u043E\u0434\u043A\u043B\u044E\u0447\u0438\u043B\u043E\u0441\u044C: " + (data.name || data.deviceId));
   },
   onClassicReady() {

@@ -6,6 +6,7 @@ const CryptoEngine = {
     publicKeys:   {},
     groupKeys:    {},
     sendCounters: {},
+    sendSessions: {},
     recvCounters: {},
     ID_DB: 'SecureBT_identity',
     ID_DB_VERSION: 2,
@@ -92,9 +93,7 @@ const CryptoEngine = {
         );
         this.sharedSecrets[peerId] = secret;
         this.sendCounters[peerId] = 0;
-        if (this.recvCounters[peerId] === undefined) {
-            this.recvCounters[peerId] = await this._loadRecvCounter('p:' + peerId);
-        }
+        this.sendSessions[peerId] = this.safeUUID().slice(0, 16);
     },
 
     // ─── Групповые ключи ─────────────────────────────────────────
@@ -106,10 +105,7 @@ const CryptoEngine = {
         );
         this.groupKeys[groupId] = key;
         this.sendCounters[groupId] = 0;
-        if (!this.recvCounters[groupId] ||
-            typeof this.recvCounters[groupId] !== 'object') {
-            this.recvCounters[groupId] = {};
-        }
+        this.sendSessions[groupId] = this.safeUUID().slice(0, 16);
         return key;
     },
 
@@ -131,10 +127,7 @@ const CryptoEngine = {
         );
         this.groupKeys[groupId] = key;
         this.sendCounters[groupId] = 0;
-        if (!this.recvCounters[groupId] ||
-            typeof this.recvCounters[groupId] !== 'object') {
-            this.recvCounters[groupId] = {};
-        }
+        this.sendSessions[groupId] = this.safeUUID().slice(0, 16);
     },
 
     // Зашифровать групповой ключ для пира через личный канал
@@ -158,6 +151,9 @@ const CryptoEngine = {
         const iv = crypto.getRandomValues(new Uint8Array(12));
 
         if (!this.sendCounters[keyId]) this.sendCounters[keyId] = 0;
+        if (!this.sendSessions[keyId]) {
+            this.sendSessions[keyId] = this.safeUUID().slice(0, 16);
+        }
         const counter = ++this.sendCounters[keyId];
 
         // Оборачиваем с метаданными для защиты от replay
@@ -171,6 +167,7 @@ const CryptoEngine = {
         const wrapper = JSON.stringify({
             d: dataStr,
             c: counter,
+            s: this.sendSessions[keyId],
             t: Date.now(),
             b: isBinary
         });
@@ -234,7 +231,7 @@ const CryptoEngine = {
                 toVerify
             );
             if (!valid) {
-                throw new Error('❌ Подпись неверна! Возможна MITM атака!');
+                throw new Error('Проверка подлинности не пройдена. Переподключитесь к контакту.');
             }
         } else {
             throw new Error('Нет ключа подписи для проверки payload');
@@ -250,32 +247,25 @@ const CryptoEngine = {
         const text = new TextDecoder().decode(buf);
 
         try {
-            const { d, c, t, b } = JSON.parse(text);
+            const { d, c, s, t, b } = JSON.parse(text);
 
             if (!isGroup && typeof c === 'number') {
-                const storeKey = 'p:' + keyId;
+                const storeKey = 'p:' + keyId + (s ? ':' + s : '');
                 const stored = await this._loadRecvCounter(storeKey);
-                const last = Math.max(this.recvCounters[keyId] ?? -1, stored);
+                const last = Math.max(this.recvCounters[storeKey] ?? -1, stored);
                 if (c <= last) {
-                    throw new Error('🚫 Replay атака! Пакет отклонён.');
+                    throw new Error('Replay packet rejected');
                 }
-                this.recvCounters[keyId] = c;
+                this.recvCounters[storeKey] = c;
                 await this._saveRecvCounter(storeKey, c);
             } else if (isGroup && signerId && typeof c === 'number') {
-                if (!this.recvCounters[keyId] ||
-                    typeof this.recvCounters[keyId] !== 'object') {
-                    this.recvCounters[keyId] = {};
-                }
-                const storeKey = 'g:' + keyId + ':' + signerId;
+                const storeKey = 'g:' + keyId + ':' + signerId + (s ? ':' + s : '');
                 const stored = await this._loadRecvCounter(storeKey);
-                const last = Math.max(
-                    this.recvCounters[keyId][signerId] ?? -1,
-                    stored
-                );
+                const last = Math.max(this.recvCounters[storeKey] ?? -1, stored);
                 if (c <= last) {
-                    throw new Error('🚫 Replay атака! Пакет отклонён.');
+                    throw new Error('Replay packet rejected');
                 }
-                this.recvCounters[keyId][signerId] = c;
+                this.recvCounters[storeKey] = c;
                 await this._saveRecvCounter(storeKey, c);
             }
 
@@ -344,6 +334,36 @@ const CryptoEngine = {
     safeUUID() {
         const b = crypto.getRandomValues(new Uint8Array(16));
         return Array.from(b).map(x => x.toString(16).padStart(2,'0')).join('');
+    },
+
+    async signObject(value) {
+        if (!this.signKeyPair?.privateKey) {
+            throw new Error('Ключ подписи не готов');
+        }
+        const data = new TextEncoder().encode(JSON.stringify(value));
+        const signature = await crypto.subtle.sign(
+            { name: 'ECDSA', hash: { name: 'SHA-256' } },
+            this.signKeyPair.privateKey,
+            data
+        );
+        return this.b64(signature);
+    },
+
+    async verifyObject(value, signatureB64, publicKeyB64) {
+        if (!signatureB64 || !publicKeyB64) return false;
+        const key = await crypto.subtle.importKey(
+            'raw',
+            this.unb64(publicKeyB64),
+            { name: 'ECDSA', namedCurve: 'P-256' },
+            false,
+            ['verify']
+        );
+        return crypto.subtle.verify(
+            { name: 'ECDSA', hash: { name: 'SHA-256' } },
+            key,
+            this.unb64(signatureB64),
+            new TextEncoder().encode(JSON.stringify(value))
+        );
     },
 
     // ─── Утилиты ─────────────────────────────────────────────────
@@ -632,7 +652,10 @@ const CryptoEngine = {
         delete this.sharedSecrets[peerId];
         delete this.publicKeys[peerId];
         delete this.sendCounters[peerId];
-        delete this.recvCounters[peerId];
+        delete this.sendSessions[peerId];
+        Object.keys(this.recvCounters)
+            .filter(k => k.startsWith('p:' + peerId + ':') || k === 'p:' + peerId)
+            .forEach(k => delete this.recvCounters[k]);
     },
 
     clearAll() {
@@ -642,6 +665,7 @@ const CryptoEngine = {
         this.publicKeys   = {};
         this.groupKeys    = {};
         this.sendCounters = {};
+        this.sendSessions = {};
         this.recvCounters = {};
     }
 };

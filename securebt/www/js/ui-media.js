@@ -31,7 +31,14 @@ const UiMedia = {
         const btn = containerEl?.querySelector('.audio-play-btn');
         if (btn) btn.textContent = '⏸️';
 
-        audio.play();
+        const play = audio.play();
+        if (play?.catch) {
+            play.catch(() => {
+                if (btn) btn.textContent = '▶️';
+                this.currentAudio = null;
+                UI.showToast('❌ Не удалось воспроизвести аудио');
+            });
+        }
         audio.onended = () => {
             if (btn) btn.textContent = '▶️';
             this.currentAudio = null;

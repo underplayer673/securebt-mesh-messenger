@@ -6,6 +6,7 @@ const CryptoEngine = {
   publicKeys: {},
   groupKeys: {},
   sendCounters: {},
+  sendSessions: {},
   recvCounters: {},
   ID_DB: "SecureBT_identity",
   ID_DB_VERSION: 2,
@@ -91,9 +92,7 @@ const CryptoEngine = {
     );
     this.sharedSecrets[peerId] = secret;
     this.sendCounters[peerId] = 0;
-    if (this.recvCounters[peerId] === void 0) {
-      this.recvCounters[peerId] = await this._loadRecvCounter("p:" + peerId);
-    }
+    this.sendSessions[peerId] = this.safeUUID().slice(0, 16);
   },
   // ─── Групповые ключи ─────────────────────────────────────────
   async generateGroupKey(groupId) {
@@ -104,9 +103,7 @@ const CryptoEngine = {
     );
     this.groupKeys[groupId] = key;
     this.sendCounters[groupId] = 0;
-    if (!this.recvCounters[groupId] || typeof this.recvCounters[groupId] !== "object") {
-      this.recvCounters[groupId] = {};
-    }
+    this.sendSessions[groupId] = this.safeUUID().slice(0, 16);
     return key;
   },
   async exportGroupKey(groupId) {
@@ -127,9 +124,7 @@ const CryptoEngine = {
     );
     this.groupKeys[groupId] = key;
     this.sendCounters[groupId] = 0;
-    if (!this.recvCounters[groupId] || typeof this.recvCounters[groupId] !== "object") {
-      this.recvCounters[groupId] = {};
-    }
+    this.sendSessions[groupId] = this.safeUUID().slice(0, 16);
   },
   // Зашифровать групповой ключ для пира через личный канал
   async encryptGroupKeyForPeer(peerId, groupId) {
@@ -145,12 +140,16 @@ const CryptoEngine = {
     if (!key) throw new Error("\u041D\u0435\u0442 \u043A\u043B\u044E\u0447\u0430 \u0434\u043B\u044F " + keyId);
     const iv = crypto.getRandomValues(new Uint8Array(12));
     if (!this.sendCounters[keyId]) this.sendCounters[keyId] = 0;
+    if (!this.sendSessions[keyId]) {
+      this.sendSessions[keyId] = this.safeUUID().slice(0, 16);
+    }
     const counter = ++this.sendCounters[keyId];
     const isBinary = !(typeof plaintext === "string");
     const dataStr = isBinary ? this.b64(plaintext instanceof Uint8Array ? plaintext : new Uint8Array(plaintext)) : plaintext;
     const wrapper = JSON.stringify({
       d: dataStr,
       c: counter,
+      s: this.sendSessions[keyId],
       t: Date.now(),
       b: isBinary
     });
@@ -201,7 +200,7 @@ const CryptoEngine = {
         toVerify
       );
       if (!valid) {
-        throw new Error("\u274C \u041F\u043E\u0434\u043F\u0438\u0441\u044C \u043D\u0435\u0432\u0435\u0440\u043D\u0430! \u0412\u043E\u0437\u043C\u043E\u0436\u043D\u0430 MITM \u0430\u0442\u0430\u043A\u0430!");
+        throw new Error("\u041F\u0440\u043E\u0432\u0435\u0440\u043A\u0430 \u043F\u043E\u0434\u043B\u0438\u043D\u043D\u043E\u0441\u0442\u0438 \u043D\u0435 \u043F\u0440\u043E\u0439\u0434\u0435\u043D\u0430. \u041F\u0435\u0440\u0435\u043F\u043E\u0434\u043A\u043B\u044E\u0447\u0438\u0442\u0435\u0441\u044C \u043A \u043A\u043E\u043D\u0442\u0430\u043A\u0442\u0443.");
       }
     } else {
       throw new Error("\u041D\u0435\u0442 \u043A\u043B\u044E\u0447\u0430 \u043F\u043E\u0434\u043F\u0438\u0441\u0438 \u0434\u043B\u044F \u043F\u0440\u043E\u0432\u0435\u0440\u043A\u0438 payload");
@@ -217,30 +216,24 @@ const CryptoEngine = {
     const buf = await this.decrypt(keyId, payload, isGroup, signerId);
     const text = new TextDecoder().decode(buf);
     try {
-      const { d, c, t, b } = JSON.parse(text);
+      const { d, c, s, t, b } = JSON.parse(text);
       if (!isGroup && typeof c === "number") {
-        const storeKey = "p:" + keyId;
+        const storeKey = "p:" + keyId + (s ? ":" + s : "");
         const stored = await this._loadRecvCounter(storeKey);
-        const last = Math.max((_a = this.recvCounters[keyId]) != null ? _a : -1, stored);
+        const last = Math.max((_a = this.recvCounters[storeKey]) != null ? _a : -1, stored);
         if (c <= last) {
-          throw new Error("\u{1F6AB} Replay \u0430\u0442\u0430\u043A\u0430! \u041F\u0430\u043A\u0435\u0442 \u043E\u0442\u043A\u043B\u043E\u043D\u0451\u043D.");
+          throw new Error("Replay packet rejected");
         }
-        this.recvCounters[keyId] = c;
+        this.recvCounters[storeKey] = c;
         await this._saveRecvCounter(storeKey, c);
       } else if (isGroup && signerId && typeof c === "number") {
-        if (!this.recvCounters[keyId] || typeof this.recvCounters[keyId] !== "object") {
-          this.recvCounters[keyId] = {};
-        }
-        const storeKey = "g:" + keyId + ":" + signerId;
+        const storeKey = "g:" + keyId + ":" + signerId + (s ? ":" + s : "");
         const stored = await this._loadRecvCounter(storeKey);
-        const last = Math.max(
-          (_b = this.recvCounters[keyId][signerId]) != null ? _b : -1,
-          stored
-        );
+        const last = Math.max((_b = this.recvCounters[storeKey]) != null ? _b : -1, stored);
         if (c <= last) {
-          throw new Error("\u{1F6AB} Replay \u0430\u0442\u0430\u043A\u0430! \u041F\u0430\u043A\u0435\u0442 \u043E\u0442\u043A\u043B\u043E\u043D\u0451\u043D.");
+          throw new Error("Replay packet rejected");
         }
-        this.recvCounters[keyId][signerId] = c;
+        this.recvCounters[storeKey] = c;
         await this._saveRecvCounter(storeKey, c);
       }
       if (t && Date.now() - t > 6e5) {
@@ -289,6 +282,35 @@ const CryptoEngine = {
   safeUUID() {
     const b = crypto.getRandomValues(new Uint8Array(16));
     return Array.from(b).map((x) => x.toString(16).padStart(2, "0")).join("");
+  },
+  async signObject(value) {
+    var _a;
+    if (!((_a = this.signKeyPair) == null ? void 0 : _a.privateKey)) {
+      throw new Error("\u041A\u043B\u044E\u0447 \u043F\u043E\u0434\u043F\u0438\u0441\u0438 \u043D\u0435 \u0433\u043E\u0442\u043E\u0432");
+    }
+    const data = new TextEncoder().encode(JSON.stringify(value));
+    const signature = await crypto.subtle.sign(
+      { name: "ECDSA", hash: { name: "SHA-256" } },
+      this.signKeyPair.privateKey,
+      data
+    );
+    return this.b64(signature);
+  },
+  async verifyObject(value, signatureB64, publicKeyB64) {
+    if (!signatureB64 || !publicKeyB64) return false;
+    const key = await crypto.subtle.importKey(
+      "raw",
+      this.unb64(publicKeyB64),
+      { name: "ECDSA", namedCurve: "P-256" },
+      false,
+      ["verify"]
+    );
+    return crypto.subtle.verify(
+      { name: "ECDSA", hash: { name: "SHA-256" } },
+      key,
+      this.unb64(signatureB64),
+      new TextEncoder().encode(JSON.stringify(value))
+    );
   },
   // ─── Утилиты ─────────────────────────────────────────────────
   b64(buf) {
@@ -584,7 +606,8 @@ const CryptoEngine = {
     delete this.sharedSecrets[peerId];
     delete this.publicKeys[peerId];
     delete this.sendCounters[peerId];
-    delete this.recvCounters[peerId];
+    delete this.sendSessions[peerId];
+    Object.keys(this.recvCounters).filter((k) => k.startsWith("p:" + peerId + ":") || k === "p:" + peerId).forEach((k) => delete this.recvCounters[k]);
   },
   clearAll() {
     this.keyPair = null;
@@ -593,6 +616,7 @@ const CryptoEngine = {
     this.publicKeys = {};
     this.groupKeys = {};
     this.sendCounters = {};
+    this.sendSessions = {};
     this.recvCounters = {};
   }
 };

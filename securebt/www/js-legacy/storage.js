@@ -104,6 +104,7 @@ const Storage = {
     const enc = this.storageKey ? await this._encryptJson(sensitive) : null;
     const toSave = {
       chatId,
+      messageId: msg.messageId || null,
       text: enc ? "" : sensitive.text,
       type: msg.type || "text",
       out: !!msg.out,
@@ -119,9 +120,45 @@ const Storage = {
       // blobUrl НЕ сохраняем — временный URL
     };
     const id = await this._add("messages", toSave);
+    if (id !== null && id !== void 0) msg.id = id;
     this._enforceLimit(chatId).catch(() => {
     });
     return id;
+  },
+  async deleteMessage(chatId, msg) {
+    if (!this.db || !chatId || !msg) return false;
+    const mediaId = msg.mediaId || null;
+    const deleted = await new Promise((resolve) => {
+      try {
+        const tx = this.db.transaction("messages", "readwrite");
+        const store = tx.objectStore("messages");
+        if (msg.id !== null && msg.id !== void 0) {
+          store.delete(msg.id);
+        } else {
+          const req = store.index("chatId").openCursor(IDBKeyRange.only(chatId));
+          req.onsuccess = (e) => {
+            const cursor = e.target.result;
+            if (!cursor) return;
+            const value = cursor.value || {};
+            const sameMessage = msg.messageId ? value.messageId === msg.messageId : value.ts === msg.ts && value.out === !!msg.out;
+            if (sameMessage) cursor.delete();
+            else cursor.continue();
+          };
+        }
+        tx.oncomplete = () => resolve(true);
+        tx.onerror = () => resolve(false);
+      } catch (_) {
+        resolve(false);
+      }
+    });
+    if (deleted && mediaId) {
+      try {
+        const tx = this.db.transaction("media", "readwrite");
+        tx.objectStore("media").delete(mediaId);
+      } catch (_) {
+      }
+    }
+    return deleted;
   },
   async _enforceLimit(chatId) {
     if (!this.db) return;
@@ -187,9 +224,11 @@ const Storage = {
     if (!this.db || !(contact == null ? void 0 : contact.peerId)) return null;
     const toSave = {
       peerId: contact.peerId,
+      deviceId: contact.deviceId || null,
       name: contact.name || "\u041A\u043E\u043D\u0442\u0430\u043A\u0442",
       verified: !!contact.verified,
       avatar: contact.avatar || null,
+      keys: contact.keys || null,
       ts: Date.now()
     };
     return this._put("contacts", toSave);
@@ -200,20 +239,40 @@ const Storage = {
   },
   // ─── Группы ──────────────────────────────────────────────────
   async saveGroup(group) {
+    var _a;
     if (!this.db || !(group == null ? void 0 : group.groupId)) return null;
+    let keyB64 = group.keyB64 || group.groupKey || null;
+    if (!keyB64 && typeof CryptoEngine !== "undefined" && ((_a = CryptoEngine.groupKeys) == null ? void 0 : _a[group.groupId])) {
+      try {
+        keyB64 = await CryptoEngine.exportGroupKey(group.groupId);
+      } catch (_) {
+      }
+    }
+    const keyEnc = keyB64 && this.storageKey ? await this._encryptJson({ keyB64 }) : null;
     const toSave = {
       groupId: group.groupId,
       name: group.name || "\u0413\u0440\u0443\u043F\u043F\u0430",
       members: group.members || [],
       myRole: group.myRole || "member",
       adminId: group.adminId || null,
+      keyEnc,
       ts: Date.now()
     };
     return this._put("groups", toSave);
   },
   async getGroups() {
     if (!this.db) return [];
-    return this._getAll("groups");
+    const groups = await this._getAll("groups");
+    for (const group of groups) {
+      if (!(group == null ? void 0 : group.keyEnc) || !this.storageKey) continue;
+      try {
+        const secret = await this._decryptJson(group.keyEnc);
+        group.keyB64 = (secret == null ? void 0 : secret.keyB64) || null;
+      } catch (_) {
+        group.keyB64 = null;
+      }
+    }
+    return groups;
   },
   // ─── Настройки ───────────────────────────────────────────────
   async saveSetting(id, value) {

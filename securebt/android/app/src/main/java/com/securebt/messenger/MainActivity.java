@@ -19,10 +19,12 @@ import android.bluetooth.le.BluetoothLeAdvertiser;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
+import android.content.BroadcastReceiver;
 import android.content.ContentResolver;
 import android.content.ContentValues;
 import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
 import android.content.pm.PackageManager;
 import android.location.LocationManager;
 import android.net.Uri;
@@ -49,6 +51,7 @@ import androidx.core.content.ContextCompat;
 
 import com.getcapacitor.BridgeActivity;
 
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
@@ -63,6 +66,11 @@ import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.security.KeyStore;
 import java.util.Set;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 import javax.crypto.Cipher;
 import javax.crypto.KeyGenerator;
 import javax.crypto.SecretKey;
@@ -74,6 +82,11 @@ public class MainActivity extends BridgeActivity {
     private static final int PERMISSION_CODE = 1001;
     private static final String NOTIFICATION_CHANNEL = "securebt_messages";
     private static final String KEYSTORE_ALIAS = "SecureBTIdentityKey";
+    private static final int DEFAULT_ATT_MTU = 23;
+    private static final int MAX_GATT_VALUE_BYTES = 512;
+    private static final int MAX_PENDING_JS_EVENTS = 512;
+    private static final int MAX_JS_EVENT_ATTEMPTS = 80;
+    private static final long JS_EVENT_RETRY_MS = 250L;
 
     // UUID сервиса - должны совпадать с JS кодом
     private static final UUID SERVICE_UUID =
@@ -94,12 +107,28 @@ public class MainActivity extends BridgeActivity {
     private BluetoothGattCharacteristic rxCharacteristic;
     private final Object sendLock = new Object();
     private final Object notifyLock = new Object();
+    private final Object bleLifecycleLock = new Object();
+    private final Object jsEventLock = new Object();
     private String pendingNotifyAddress = null;
     private int pendingNotifyStatus = BluetoothGatt.GATT_SUCCESS;
     private final Map<String, Long> lastWriteAt = new HashMap<>();
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
+    private final ThreadPoolExecutor gattSendExecutor = new ThreadPoolExecutor(
+        1,
+        1,
+        0L,
+        TimeUnit.MILLISECONDS,
+        new ArrayBlockingQueue<>(64)
+    );
     private volatile boolean gattServiceReady = false;
+    private volatile boolean gattServerStarting = false;
     private volatile boolean advertisingRequested = false;
+    private volatile boolean advertisingStarting = false;
+    private volatile boolean advertisingActive = false;
+    private volatile boolean bluetoothWasEnabled = false;
+    private volatile boolean activityDestroyed = false;
+    private boolean bluetoothReceiverRegistered = false;
+    private BluetoothGattService pendingGattService;
     private volatile boolean classicRunning = false;
     private BluetoothServerSocket classicServerSocket;
     private Thread classicAcceptThread;
@@ -108,9 +137,40 @@ public class MainActivity extends BridgeActivity {
     private final Map<String, StringBuilder> classicBuffers = new HashMap<>();
 
     // Подключённые устройства
-    private final Map<String, BluetoothDevice> connectedDevices = new HashMap<>();
+    private final Map<String, BluetoothDevice> connectedDevices = new ConcurrentHashMap<>();
     // Буферы входящих данных (для сборки чанков)
-    private final Map<String, StringBuilder> deviceBuffers = new HashMap<>();
+    private final Map<String, StringBuilder> deviceBuffers = new ConcurrentHashMap<>();
+    private final Map<String, Integer> negotiatedMtus = new ConcurrentHashMap<>();
+    private final ArrayDeque<PendingJsEvent> pendingJsEvents = new ArrayDeque<>();
+    private boolean jsEventPumpActive = false;
+
+    private static final class PendingJsEvent {
+        final String event;
+        final String jsonData;
+        int attempts;
+
+        PendingJsEvent(String event, String jsonData) {
+            this.event = event;
+            this.jsonData = jsonData;
+        }
+    }
+
+    private final BroadcastReceiver bluetoothStateReceiver = new BroadcastReceiver() {
+        @Override
+        public void onReceive(Context context, Intent intent) {
+            if (!BluetoothAdapter.ACTION_STATE_CHANGED.equals(intent.getAction())) return;
+            int state = intent.getIntExtra(
+                BluetoothAdapter.EXTRA_STATE,
+                BluetoothAdapter.ERROR
+            );
+            if (state == BluetoothAdapter.STATE_OFF ||
+                state == BluetoothAdapter.STATE_TURNING_OFF) {
+                handleBluetoothUnavailable(true);
+            } else if (state == BluetoothAdapter.STATE_ON) {
+                ensureBluetoothReady();
+            }
+        }
+    };
 
     @Override
     public void onCreate(Bundle savedInstanceState) {
@@ -119,9 +179,40 @@ public class MainActivity extends BridgeActivity {
         // Настройка WebView для Web Crypto API
         setupWebView();
         setupNotifications();
+        registerBluetoothStateReceiver();
 
         // Запрашиваем разрешения
         requestPermissions();
+    }
+
+    @Override
+    public void onResume() {
+        super.onResume();
+        if (!hasBluetoothRuntimePermissions()) return;
+        mainHandler.post(() -> {
+            if (ensureBluetoothReady()) {
+                mainHandler.postDelayed(
+                    MainActivity.this::notifyConnectedDevicesSnapshot,
+                    350L
+                );
+            }
+        });
+    }
+
+    private void registerBluetoothStateReceiver() {
+        if (bluetoothReceiverRegistered) return;
+        try {
+            IntentFilter filter = new IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED);
+            ContextCompat.registerReceiver(
+                this,
+                bluetoothStateReceiver,
+                filter,
+                ContextCompat.RECEIVER_NOT_EXPORTED
+            );
+            bluetoothReceiverRegistered = true;
+        } catch (Exception e) {
+            Log.e(TAG, "Bluetooth receiver registration failed", e);
+        }
     }
 
     private void setupWebView() {
@@ -201,6 +292,13 @@ public class MainActivity extends BridgeActivity {
     private boolean hasPermission(String permission) {
         return ContextCompat.checkSelfPermission(this, permission)
             == PackageManager.PERMISSION_GRANTED;
+    }
+
+    private boolean hasBluetoothRuntimePermissions() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return true;
+        return hasPermission(Manifest.permission.BLUETOOTH_SCAN) &&
+            hasPermission(Manifest.permission.BLUETOOTH_CONNECT) &&
+            hasPermission(Manifest.permission.BLUETOOTH_ADVERTISE);
     }
 
     private boolean isBluetoothEnabled() {
@@ -390,6 +488,11 @@ public class MainActivity extends BridgeActivity {
 
     // ─── Инициализация Bluetooth ────────────────────────────────
     private void initBluetooth() {
+        ensureBluetoothReady();
+    }
+
+    @SuppressWarnings("unused")
+    private void initBluetoothLegacy() {
         bluetoothManager = (BluetoothManager)
             getSystemService(Context.BLUETOOTH_SERVICE);
         if (bluetoothManager == null) {
@@ -413,22 +516,99 @@ public class MainActivity extends BridgeActivity {
         notifyJS("onBluetoothReady", "{}");
     }
 
-    // ─── GATT Сервер ────────────────────────────────────────────
-    private void startGattServer() {
-        if (bluetoothManager == null) return;
+    private boolean ensureBluetoothReady() {
+        if (activityDestroyed || !hasBluetoothRuntimePermissions()) return false;
 
+        boolean announceReady;
+        synchronized (bleLifecycleLock) {
+            if (bluetoothManager == null) {
+                bluetoothManager = (BluetoothManager)
+                    getSystemService(Context.BLUETOOTH_SERVICE);
+            }
+            if (bluetoothManager == null) {
+                Log.e(TAG, "BluetoothManager unavailable");
+                return false;
+            }
+
+            bluetoothAdapter = bluetoothManager.getAdapter();
+            boolean enabled;
+            try {
+                enabled = bluetoothAdapter != null && bluetoothAdapter.isEnabled();
+            } catch (SecurityException e) {
+                Log.w(TAG, "Bluetooth state permission missing", e);
+                return false;
+            }
+            if (!enabled) {
+                handleBluetoothUnavailable(false);
+                return false;
+            }
+
+            announceReady = !bluetoothWasEnabled;
+            bluetoothWasEnabled = true;
+            startGattServer();
+            startAdvertising();
+        }
+
+        if (announceReady) {
+            Log.i(TAG, "Bluetooth initialized");
+            notifyJS("onBluetoothReady", "{}");
+        }
+        return true;
+    }
+
+    private void handleBluetoothUnavailable(boolean notifyDisabled) {
+        List<String> disconnected;
+        synchronized (bleLifecycleLock) {
+            boolean hadState = bluetoothWasEnabled || gattServer != null ||
+                advertisingActive || advertisingStarting;
+            bluetoothWasEnabled = false;
+            stopAdvertisingLocked();
+            closeGattServerLocked();
+            disconnected = new ArrayList<>(connectedDevices.keySet());
+            connectedDevices.clear();
+            deviceBuffers.clear();
+            negotiatedMtus.clear();
+            gattSendExecutor.getQueue().clear();
+            if (!hadState && !notifyDisabled) return;
+        }
+
+        for (String deviceId : disconnected) {
+            notifyJS("onDeviceDisconnected",
+                "{\"deviceId\":\"" + jsonEscape(deviceId) + "\"}");
+        }
+        stopClassicServer();
+        if (notifyDisabled) notifyJS("onBluetoothDisabled", "{}");
+    }
+
+    private void closeGattServerLocked() {
         gattServiceReady = false;
-        try {
-            if (gattServer != null) gattServer.close();
-        } catch (Exception ignored) {}
+        gattServerStarting = false;
+        advertisingRequested = false;
+        pendingGattService = null;
+        if (gattServer != null) {
+            try { gattServer.close(); }
+            catch (Exception ignored) {}
+        }
         gattServer = null;
         txCharacteristic = null;
         rxCharacteristic = null;
+    }
+
+    // ─── GATT Сервер ────────────────────────────────────────────
+    private void startGattServer() {
+        if (bluetoothManager == null) return;
+        if (gattServer != null && (gattServiceReady || gattServerStarting)) {
+            return;
+        }
+
+        closeGattServerLocked();
+        gattServerStarting = true;
 
         gattServer = bluetoothManager.openGattServer(
             this, gattServerCallback
         );
         if (gattServer == null) {
+            gattServerStarting = false;
             Log.e(TAG, "Не удалось открыть GATT сервер");
             return;
         }
@@ -443,7 +623,7 @@ public class MainActivity extends BridgeActivity {
         txCharacteristic = new BluetoothGattCharacteristic(
             CHAR_TX_UUID,
             BluetoothGattCharacteristic.PROPERTY_READ |
-            BluetoothGattCharacteristic.PROPERTY_NOTIFY,
+            BluetoothGattCharacteristic.PROPERTY_INDICATE,
             BluetoothGattCharacteristic.PERMISSION_READ
         );
         // Добавляем дескриптор для notifications
@@ -452,7 +632,7 @@ public class MainActivity extends BridgeActivity {
             BluetoothGattDescriptor.PERMISSION_READ |
             BluetoothGattDescriptor.PERMISSION_WRITE
         );
-        txDescriptor.setValue(BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE);
+        txDescriptor.setValue(BluetoothGattDescriptor.ENABLE_INDICATION_VALUE);
         txCharacteristic.addDescriptor(txDescriptor);
 
         // RX характеристика (клиент пишет, сервер читает)
@@ -465,9 +645,14 @@ public class MainActivity extends BridgeActivity {
 
         service.addCharacteristic(txCharacteristic);
         service.addCharacteristic(rxCharacteristic);
+        pendingGattService = service;
         boolean added = gattServer.addService(service);
         if (!added) {
+            gattServerStarting = false;
+            pendingGattService = null;
             Log.e(TAG, "GATT service add failed");
+            closeGattServerLocked();
+            return;
         }
 
         Log.i(TAG, "GATT сервер запущен");
@@ -485,6 +670,7 @@ public class MainActivity extends BridgeActivity {
                 Log.i(TAG, "Устройство подключилось: " + addr);
                 connectedDevices.put(addr, device);
                 deviceBuffers.put(addr, new StringBuilder());
+                negotiatedMtus.put(addr, DEFAULT_ATT_MTU);
                 notifyJS("onDeviceConnected",
                     "{\"deviceId\":\"" + addr + "\"," +
                     "\"name\":\"" + safeDeviceName(device) + "\"}");
@@ -492,6 +678,7 @@ public class MainActivity extends BridgeActivity {
                 Log.i(TAG, "Устройство отключилось: " + addr);
                 connectedDevices.remove(addr);
                 deviceBuffers.remove(addr);
+                negotiatedMtus.remove(addr);
                 notifyJS("onDeviceDisconnected",
                     "{\"deviceId\":\"" + addr + "\"}");
             }
@@ -499,14 +686,21 @@ public class MainActivity extends BridgeActivity {
 
         @Override
         public void onServiceAdded(int status, BluetoothGattService service) {
-            if (service != null && service.getUuid().equals(SERVICE_UUID) &&
+            if (service != null && service == pendingGattService &&
+                service.getUuid().equals(SERVICE_UUID) &&
                 status == BluetoothGatt.GATT_SUCCESS) {
+                gattServerStarting = false;
                 gattServiceReady = true;
+                pendingGattService = null;
                 Log.i(TAG, "GATT SecureBT service ready");
                 if (advertisingRequested) {
                     mainHandler.post(() -> startAdvertising());
                 }
             } else {
+                if (service == pendingGattService) {
+                    gattServerStarting = false;
+                    pendingGattService = null;
+                }
                 Log.w(TAG, "GATT service add status: " + status);
             }
         }
@@ -569,19 +763,42 @@ public class MainActivity extends BridgeActivity {
             int offset,
             byte[] value
         ) {
+            int responseStatus = BluetoothGatt.GATT_SUCCESS;
+            if (descriptor != null &&
+                descriptor.getUuid().equals(DESCRIPTOR_UUID) &&
+                value != null) {
+                if (Arrays.equals(value, BluetoothGattDescriptor.ENABLE_INDICATION_VALUE) ||
+                    Arrays.equals(value, BluetoothGattDescriptor.DISABLE_NOTIFICATION_VALUE)) {
+                    descriptor.setValue(value);
+                } else {
+                    // Reject cached NOTIFY subscription. Client refreshes services
+                    // and retries with reliable INDICATE.
+                    responseStatus = BluetoothGatt.GATT_REQUEST_NOT_SUPPORTED;
+                }
+            }
             if (responseNeeded) {
                 gattServer.sendResponse(device, requestId,
-                    BluetoothGatt.GATT_SUCCESS, 0, null);
+                    responseStatus, 0, null);
             }
         }
 
         @Override
         public void onNotificationSent(BluetoothDevice device, int status) {
             synchronized (notifyLock) {
+                String address = device == null ? null : device.getAddress();
+                if (pendingNotifyAddress == null ||
+                    !pendingNotifyAddress.equals(address)) return;
                 pendingNotifyAddress = null;
                 pendingNotifyStatus = status;
                 notifyLock.notifyAll();
             }
+        }
+
+        @Override
+        public void onMtuChanged(BluetoothDevice device, int mtu) {
+            if (device == null || mtu < DEFAULT_ATT_MTU) return;
+            negotiatedMtus.put(device.getAddress(), mtu);
+            Log.i(TAG, "GATT MTU " + device.getAddress() + ": " + mtu);
         }
     };
 
@@ -618,7 +835,8 @@ public class MainActivity extends BridgeActivity {
 
     // ─── BLE Advertising ────────────────────────────────────────
     private void startAdvertising() {
-        if (bluetoothAdapter == null) return;
+        if (activityDestroyed || bluetoothAdapter == null ||
+            advertisingActive || advertisingStarting) return;
         if (!gattServiceReady) {
             advertisingRequested = true;
             Log.i(TAG, "BLE advertising deferred until GATT service is ready");
@@ -649,12 +867,35 @@ public class MainActivity extends BridgeActivity {
             .build();
 
         advertisingRequested = false;
-        advertiser.startAdvertising(settings, data, scanResponse,
-            advertiseCallback);
+        advertisingStarting = true;
+        try {
+            advertiser.startAdvertising(settings, data, scanResponse,
+                advertiseCallback);
+        } catch (Exception e) {
+            advertisingStarting = false;
+            advertisingActive = false;
+            Log.e(TAG, "BLE advertising start failed", e);
+        }
         Log.i(TAG, "BLE Advertising запущен");
     }
 
+    private void stopAdvertisingLocked() {
+        if (advertiser != null && (advertisingActive || advertisingStarting)) {
+            try { advertiser.stopAdvertising(advertiseCallback); }
+            catch (Exception ignored) {}
+        }
+        advertisingActive = false;
+        advertisingStarting = false;
+        advertisingRequested = false;
+        advertiser = null;
+    }
+
     private boolean restartBleServer() {
+        return ensureBluetoothReady();
+    }
+
+    @SuppressWarnings("unused")
+    private boolean restartBleServerLegacy() {
         try {
             if (bluetoothManager == null) {
                 bluetoothManager = (BluetoothManager)
@@ -684,12 +925,22 @@ public class MainActivity extends BridgeActivity {
     private final AdvertiseCallback advertiseCallback = new AdvertiseCallback() {
         @Override
         public void onStartSuccess(AdvertiseSettings settingsInEffect) {
+            advertisingStarting = false;
+            advertisingActive = true;
             Log.i(TAG, "Advertising начат успешно");
             notifyJS("onAdvertisingStarted", "{}");
         }
 
         @Override
         public void onStartFailure(int errorCode) {
+            advertisingStarting = false;
+            if (errorCode == AdvertiseCallback.ADVERTISE_FAILED_ALREADY_STARTED) {
+                advertisingActive = true;
+                Log.i(TAG, "BLE advertising already active");
+                notifyJS("onAdvertisingStarted", "{}");
+                return;
+            }
+            advertisingActive = false;
             Log.e(TAG, "Ошибка advertising: " + errorCode);
             notifyJS("onAdvertisingFailed",
                 "{\"error\": " + errorCode + "}");
@@ -707,17 +958,20 @@ public class MainActivity extends BridgeActivity {
 
         synchronized (sendLock) {
             byte[] bytes = data.getBytes(StandardCharsets.UTF_8);
-            int CHUNK = 180;
+            int mtu = negotiatedMtus.getOrDefault(
+                deviceAddress,
+                DEFAULT_ATT_MTU
+            );
+            int chunkSize = Math.max(
+                DEFAULT_ATT_MTU - 3,
+                Math.min(MAX_GATT_VALUE_BYTES, mtu - 3)
+            );
 
-            for (int i = 0; i < bytes.length; i += CHUNK) {
-                int end = Math.min(i + CHUNK, bytes.length);
+            for (int i = 0; i < bytes.length; i += chunkSize) {
+                int end = Math.min(i + chunkSize, bytes.length);
                 byte[] chunk = Arrays.copyOfRange(bytes, i, end);
                 if (!notifyDeviceChunk(device, chunk)) {
                     Log.w(TAG, "sendToDevice: chunk failed for " + deviceAddress);
-                    return false;
-                }
-                try { Thread.sleep(18); } catch (InterruptedException e) {
-                    Thread.currentThread().interrupt();
                     return false;
                 }
             }
@@ -725,14 +979,49 @@ public class MainActivity extends BridgeActivity {
         return true;
     }
 
+    private boolean enqueueSendToDevice(String deviceAddress, String data) {
+        if (activityDestroyed || deviceAddress == null || data == null ||
+            !connectedDevices.containsKey(deviceAddress)) return false;
+        try {
+            gattSendExecutor.execute(() -> {
+                try {
+                    if (!sendToDevice(deviceAddress, data)) {
+                        Log.w(TAG, "Queued GATT send failed for " + deviceAddress);
+                    }
+                } catch (Exception e) {
+                    Log.e(TAG, "Queued GATT send error for " + deviceAddress, e);
+                }
+            });
+            return true;
+        } catch (RejectedExecutionException e) {
+            Log.w(TAG, "GATT send queue full for " + deviceAddress);
+            return false;
+        }
+    }
+
+    @SuppressWarnings("deprecation")
     private boolean notifyDeviceChunk(BluetoothDevice device, byte[] chunk) {
         String addr = device.getAddress();
         synchronized (notifyLock) {
             pendingNotifyAddress = addr;
             pendingNotifyStatus = BluetoothGatt.GATT_FAILURE;
-            txCharacteristic.setValue(chunk);
-            boolean started = gattServer.notifyCharacteristicChanged(device,
-                txCharacteristic, false);
+            boolean started;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                int result = gattServer.notifyCharacteristicChanged(
+                    device,
+                    txCharacteristic,
+                    true,
+                    chunk
+                );
+                started = result == 0;
+            } else {
+                txCharacteristic.setValue(chunk);
+                started = gattServer.notifyCharacteristicChanged(
+                    device,
+                    txCharacteristic,
+                    true
+                );
+            }
             if (!started) {
                 pendingNotifyAddress = null;
                 notifyLock.notifyAll();
@@ -1016,7 +1305,7 @@ public class MainActivity extends BridgeActivity {
         @JavascriptInterface
         public boolean sendToDevice(String deviceAddress, String data) {
             if (deviceAddress == null || data == null) return false;
-            return MainActivity.this.sendToDevice(deviceAddress, data);
+            return MainActivity.this.enqueueSendToDevice(deviceAddress, data);
         }
 
         @JavascriptInterface
@@ -1092,6 +1381,67 @@ public class MainActivity extends BridgeActivity {
 
     // ─── Коммуникация с JavaScript ──────────────────────────────
     private void notifyJS(String event, String jsonData) {
+        if (activityDestroyed || event == null) return;
+        synchronized (jsEventLock) {
+            if (pendingJsEvents.size() >= MAX_PENDING_JS_EVENTS) {
+                Log.w(TAG, "Native JS event queue full, dropping " + event);
+                return;
+            }
+            pendingJsEvents.addLast(new PendingJsEvent(
+                event,
+                jsonData == null ? "{}" : jsonData
+            ));
+            if (jsEventPumpActive) return;
+            jsEventPumpActive = true;
+        }
+        mainHandler.post(this::pumpPendingJsEvents);
+    }
+
+    private void pumpPendingJsEvents() {
+        if (activityDestroyed) return;
+        final PendingJsEvent pending;
+        synchronized (jsEventLock) {
+            pending = pendingJsEvents.peekFirst();
+            if (pending == null) {
+                jsEventPumpActive = false;
+                return;
+            }
+        }
+
+        String eventName = jsonEscape(pending.event);
+        String script = "(function(){try{" +
+            "var h=window.NativeEvents;" +
+            "var f=h&&h[\"" + eventName + "\"];" +
+            "if(typeof f==='function'){f.call(h," + pending.jsonData + ");return true;}" +
+            "}catch(e){}return false;})()";
+        try {
+            getBridge().getWebView().evaluateJavascript(script, result -> {
+                boolean delivered = "true".equals(result);
+                long delay = delivered ? 0L : JS_EVENT_RETRY_MS;
+                synchronized (jsEventLock) {
+                    if (pendingJsEvents.peekFirst() != pending) return;
+                    if (delivered) {
+                        pendingJsEvents.removeFirst();
+                    } else if (++pending.attempts >= MAX_JS_EVENT_ATTEMPTS) {
+                        pendingJsEvents.removeFirst();
+                        Log.w(TAG, "Native JS event expired: " + pending.event);
+                    }
+                }
+                mainHandler.postDelayed(this::pumpPendingJsEvents, delay);
+            });
+        } catch (Exception e) {
+            synchronized (jsEventLock) {
+                if (++pending.attempts >= MAX_JS_EVENT_ATTEMPTS &&
+                    pendingJsEvents.peekFirst() == pending) {
+                    pendingJsEvents.removeFirst();
+                }
+            }
+            mainHandler.postDelayed(this::pumpPendingJsEvents, JS_EVENT_RETRY_MS);
+        }
+    }
+
+    @SuppressWarnings("unused")
+    private void notifyJSLegacy(String event, String jsonData) {
         String script = "if(window.NativeEvents && " +
             "typeof window.NativeEvents." + event + "==='function'){" +
             "window.NativeEvents." + event + "(" + jsonData + ");}";
@@ -1102,6 +1452,31 @@ public class MainActivity extends BridgeActivity {
                 Log.e(TAG, "Ошибка вызова JS:", e);
             }
         });
+    }
+
+    private void notifyConnectedDevicesSnapshot() {
+        if (activityDestroyed) return;
+        for (Map.Entry<String, BluetoothDevice> entry : connectedDevices.entrySet()) {
+            BluetoothDevice device = entry.getValue();
+            notifyJS("onDeviceConnected",
+                "{\"deviceId\":\"" + jsonEscape(entry.getKey()) + "\"," +
+                "\"name\":\"" + safeDeviceName(device) + "\"," +
+                "\"snapshot\":true}");
+        }
+
+        List<BluetoothSocket> sockets;
+        synchronized (classicLock) {
+            sockets = new ArrayList<>(classicSockets.values());
+        }
+        for (BluetoothSocket socket : sockets) {
+            if (socket == null || !socket.isConnected()) continue;
+            BluetoothDevice device = socket.getRemoteDevice();
+            String id = classicId(device.getAddress());
+            notifyJS("onDeviceConnected",
+                "{\"deviceId\":\"" + jsonEscape(id) + "\"," +
+                "\"name\":\"" + safeDeviceName(device) + "\"," +
+                "\"classic\":true,\"snapshot\":true}");
+        }
     }
 
     private String safeDeviceName(BluetoothDevice device) {
@@ -1129,7 +1504,25 @@ public class MainActivity extends BridgeActivity {
 
     @Override
     public void onDestroy() {
-        super.onDestroy();
+        activityDestroyed = true;
+        if (bluetoothReceiverRegistered) {
+            try { unregisterReceiver(bluetoothStateReceiver); }
+            catch (Exception ignored) {}
+            bluetoothReceiverRegistered = false;
+        }
+        mainHandler.removeCallbacksAndMessages(null);
+        gattSendExecutor.shutdownNow();
+        synchronized (jsEventLock) {
+            pendingJsEvents.clear();
+            jsEventPumpActive = false;
+        }
+        synchronized (bleLifecycleLock) {
+            stopAdvertisingLocked();
+            closeGattServerLocked();
+            connectedDevices.clear();
+            deviceBuffers.clear();
+            negotiatedMtus.clear();
+        }
         // Останавливаем advertising
         if (advertiser != null) {
             try {
@@ -1144,5 +1537,6 @@ public class MainActivity extends BridgeActivity {
         }
         stopClassicServer();
         Log.i(TAG, "SecureBT остановлен");
+        super.onDestroy();
     }
 }

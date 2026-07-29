@@ -84,7 +84,7 @@ const GroupChat = {
         Storage.saveGroup(groupData);
     },
 
-    async receiveMessage(groupId, senderPeerId, content, type) {
+    async receiveMessage(groupId, senderPeerId, content, type, meta = {}) {
         if (!groupId || !senderPeerId) return;
 
         const group = UI.groups[groupId];
@@ -122,6 +122,7 @@ const GroupChat = {
 
         const msg = {
             chatId:  groupId,
+            messageId: meta.messageId || content?.messageId || CryptoEngine.safeUUID(),
             text, type,
             out:     false,
             ts:      Date.now(),
@@ -255,18 +256,33 @@ const App = {
             Storage.getGroups()
         ]);
 
-        contacts.forEach(c => {
+        for (const c of contacts) {
             if (c?.peerId) {
                 UI.contacts[c.peerId] = { ...c, online: false };
                 UI.unread[c.peerId]   = 0;
+                if (c.verified && c.keys?.ecdh && c.keys?.ecdsa) {
+                    try {
+                        const derived = await CryptoEngine.peerIdFromKey(c.keys.ecdh);
+                        if (derived === c.peerId) {
+                            await CryptoEngine.importPeerKey(c.peerId, c.keys);
+                            await CryptoEngine.deriveSecret(c.peerId);
+                        }
+                    } catch (e) {
+                        console.warn('Stored contact key restore failed:', c.peerId, e);
+                    }
+                }
             }
-        });
-        groups.forEach(g => {
+        }
+        for (const g of groups) {
             if (g?.groupId) {
+                if (g.keyB64) {
+                    try { await CryptoEngine.importGroupKey(g.groupId, g.keyB64); }
+                    catch (e) { console.warn('Stored group key restore failed:', g.groupId, e); }
+                }
                 UI.groups[g.groupId] = { ...g };
                 UI.unread[g.groupId] = 0;
             }
-        });
+        }
 
         UI.renderContacts();
         UI.renderGroups();
@@ -280,6 +296,13 @@ const App = {
         document.addEventListener('visibilitychange', () => {
             if (document.hidden && this.blurEnabled) {
                 this._showBlurOverlay();
+            } else if (!document.hidden) {
+                try { window.SecureBTNative?.startBleServer?.(); } catch (_) {}
+                if (typeof BT !== 'undefined') BT._backgroundScan?.();
+                if (typeof InternetManager !== 'undefined' && InternetManager.enabled &&
+                    (!InternetManager.ws || InternetManager.ws.readyState > 1)) {
+                    InternetManager.connectSignaling();
+                }
             }
         });
 
@@ -293,7 +316,11 @@ const App = {
         }, 60000);
         await this._sleep(350);
         UI.showScreen('screen-main');
-        this._initialized = true; if(typeof InternetManager!=='undefined') InternetManager.init();
+        this._initialized = true;
+        try { window.SecureBTNative?.startBleServer?.(); } catch (_) {}
+        if (typeof MediaManager !== 'undefined') MediaManager.init();
+        if(typeof InternetManager!=='undefined') InternetManager.init();
+        setTimeout(() => BT._backgroundScan?.(), 800);
         if (this.lockPassword) this._showBlurOverlay();
 
         setTimeout(() => {
@@ -478,7 +505,7 @@ const App = {
 
     async setAvatarFromFile(file) {
         if (!file) return;
-        const blob = await MediaManager._compressImage(file, 256, 0.82);
+        const blob = await MediaManager._compressImage(file, 128, 0.68);
         const dataUrl = await this._blobToDataUrl(blob);
         this.avatar = dataUrl;
         await Storage.saveSetting('avatar', dataUrl);

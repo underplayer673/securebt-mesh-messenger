@@ -7,6 +7,7 @@ const ChatUI = {
   MAX_BLOB_URLS: 150,
   MAX_MSGS_IN_DOM: 100,
   _localSeq: 0,
+  _mediaSending: false,
   // ─── Blob URL менеджмент ──────────────────────────────────────
   _createBlobUrl(blob) {
     if (!blob) return null;
@@ -95,11 +96,22 @@ const ChatUI = {
     const chat = this.currentChat;
     if (!(chat == null ? void 0 : chat.id)) return;
     if (MediaManager.pendingMedia) {
+      if (this._mediaSending) {
+        UI.showToast("\u23F3 \u0414\u043E\u0436\u0434\u0438\u0442\u0435\u0441\u044C \u043E\u043A\u043E\u043D\u0447\u0430\u043D\u0438\u044F \u0442\u0435\u043A\u0443\u0449\u0435\u0439 \u043E\u0442\u043F\u0440\u0430\u0432\u043A\u0438");
+        return;
+      }
       const pending = MediaManager.pendingMedia;
       MediaManager.clearPreview();
-      this._sendMedia(chat.id, chat.isGroup, pending).catch((e) => {
-        console.error("media background send error:", e);
-      });
+      this._mediaSending = true;
+      (async () => {
+        try {
+          await this._sendMedia(chat.id, chat.isGroup, pending);
+        } catch (e) {
+          console.error("media background send error:", e);
+        } finally {
+          this._mediaSending = false;
+        }
+      })();
       return;
     }
     const input = document.getElementById("message-input");
@@ -110,6 +122,7 @@ const ChatUI = {
     this._toggleSendVoice(false);
     const msg = {
       chatId: chat.id,
+      messageId: CryptoEngine.safeUUID(),
       text,
       type: "text",
       out: true,
@@ -121,9 +134,9 @@ const ChatUI = {
     try {
       let ok = false;
       if (chat.isGroup) {
-        ok = await BT.sendGroupMessage(chat.id, text, "text");
+        ok = await BT.sendGroupMessage(chat.id, text, "text", msg.messageId);
       } else {
-        ok = await BT.sendMessage(chat.id, text, "text");
+        ok = await BT.sendMessage(chat.id, text, "text", msg.messageId);
       }
       if (!ok && typeof InternetManager !== "undefined" && InternetManager.enabled) {
         if (chat.isGroup) {
@@ -133,7 +146,8 @@ const ChatUI = {
               MeshRouter.createPacket("GROUP_MSG", {
                 groupId: chat.id,
                 payload,
-                type: "text"
+                type: "text",
+                messageId: msg.messageId
               })
             );
           })();
@@ -141,7 +155,11 @@ const ChatUI = {
           const payload = await CryptoEngine.encrypt(chat.id, text, false);
           ok = InternetManager.sendRaw(
             chat.id,
-            MeshRouter.createPacket("MSG", { payload, type: "text" }, chat.id)
+            MeshRouter.createPacket(
+              "MSG",
+              { payload, type: "text", messageId: msg.messageId },
+              chat.id
+            )
           );
         }
       }
@@ -161,6 +179,7 @@ const ChatUI = {
     const blobUrl = this._createBlobUrl(blob);
     const msg = {
       chatId: id,
+      messageId: CryptoEngine.safeUUID(),
       type,
       text: this._mediaLabel(type, duration, name),
       out: true,
@@ -182,14 +201,16 @@ const ChatUI = {
         const ok = await BT.sendGroupMedia(id, blob, type, {
           name,
           size,
-          duration
+          duration,
+          messageId: msg.messageId
         });
         if (!ok) throw new Error("Media send failed");
       } else {
         const ok = await BT.sendMedia(id, blob, type, {
           name,
           size,
-          duration
+          duration,
+          messageId: msg.messageId
         });
         if (!ok) throw new Error("Media send failed");
       }
@@ -225,7 +246,7 @@ const ChatUI = {
       UI.showToast("\u{1F4CC} \u0421\u043E\u043E\u0431\u0449\u0435\u043D\u0438\u0435 \u0437\u0430\u043A\u0440\u0435\u043F\u043B\u0435\u043D\u043E");
     }
   },
-  async receiveMessage(peerId, content, type = "text") {
+  async receiveMessage(peerId, content, type = "text", meta = {}) {
     var _a, _b, _c, _d;
     if (!peerId) return;
     let text = "";
@@ -263,6 +284,7 @@ const ChatUI = {
     }
     const msg = {
       chatId: peerId,
+      messageId: meta.messageId || (content == null ? void 0 : content.messageId) || CryptoEngine.safeUUID(),
       text,
       type,
       out: false,
@@ -356,6 +378,7 @@ const ChatUI = {
     const wrap = document.createElement("div");
     wrap.className = "message ".concat(msg.out ? "out" : "in");
     wrap.dataset.localMsgId = msg.localId;
+    if (msg.messageId) wrap.dataset.messageId = msg.messageId;
     if (!msg.out && msg.sender) {
       const senderEl = document.createElement("div");
       senderEl.className = "message-sender";
@@ -381,7 +404,133 @@ const ChatUI = {
       timeEl.appendChild(st);
     }
     wrap.appendChild(timeEl);
+    const actions = document.createElement("div");
+    actions.className = "message-actions";
+    if ((msg.type || "text") === "text") {
+      actions.appendChild(this._createMessageAction(
+        "\u041A\u043E\u043F\u0438\u0440\u043E\u0432\u0430\u0442\u044C",
+        "copy",
+        () => this.copyMessageText(msg.text || "")
+      ));
+    }
+    if (msg.out) {
+      actions.appendChild(this._createMessageAction(
+        "\u0423\u0434\u0430\u043B\u0438\u0442\u044C \u0443 \u0441\u0435\u0431\u044F",
+        "delete-local",
+        () => this.deleteMessage(msg, false)
+      ));
+      actions.appendChild(this._createMessageAction(
+        "\u0423\u0434\u0430\u043B\u0438\u0442\u044C \u0443 \u0432\u0441\u0435\u0445",
+        "delete-all",
+        () => this.deleteMessage(msg, true)
+      ));
+    }
+    if (actions.childElementCount) wrap.appendChild(actions);
     return wrap;
+  },
+  _createMessageAction(label, action, handler) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "message-action message-action-".concat(action);
+    button.textContent = label;
+    button.addEventListener("click", (event) => {
+      event.stopPropagation();
+      Promise.resolve(handler()).catch((error) => {
+        console.error("message action failed:", error);
+        UI.showToast("\u274C " + ((error == null ? void 0 : error.message) || "\u041E\u0448\u0438\u0431\u043A\u0430"));
+      });
+    });
+    return button;
+  },
+  async copyMessageText(text) {
+    var _a;
+    const value = String(text || "");
+    if (!value) return;
+    try {
+      if ((_a = navigator.clipboard) == null ? void 0 : _a.writeText) {
+        await navigator.clipboard.writeText(value);
+      } else {
+        const input = document.createElement("textarea");
+        input.value = value;
+        input.setAttribute("readonly", "");
+        input.style.position = "fixed";
+        input.style.opacity = "0";
+        document.body.appendChild(input);
+        let copied = false;
+        try {
+          input.select();
+          copied = document.execCommand("copy");
+        } finally {
+          input.remove();
+        }
+        if (!copied) throw new Error("\u041D\u0435 \u0443\u0434\u0430\u043B\u043E\u0441\u044C \u0441\u043A\u043E\u043F\u0438\u0440\u043E\u0432\u0430\u0442\u044C");
+      }
+      UI.showToast("\u{1F4CB} \u0421\u043A\u043E\u043F\u0438\u0440\u043E\u0432\u0430\u043D\u043E");
+    } catch (error) {
+      console.error("copy message failed:", error);
+      UI.showToast("\u274C \u041D\u0435 \u0443\u0434\u0430\u043B\u043E\u0441\u044C \u0441\u043A\u043E\u043F\u0438\u0440\u043E\u0432\u0430\u0442\u044C");
+      return false;
+    }
+    return true;
+  },
+  async deleteMessage(msg, forEveryone = false) {
+    var _a;
+    if (!(msg == null ? void 0 : msg.chatId)) {
+      UI.showToast("\u274C \u0421\u043E\u043E\u0431\u0449\u0435\u043D\u0438\u0435 \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D\u043E");
+      return false;
+    }
+    if (forEveryone && !msg.messageId) {
+      UI.showToast("\u274C \u0421\u0442\u0430\u0440\u043E\u0435 \u0441\u043E\u043E\u0431\u0449\u0435\u043D\u0438\u0435 \u043C\u043E\u0436\u043D\u043E \u0443\u0434\u0430\u043B\u0438\u0442\u044C \u0442\u043E\u043B\u044C\u043A\u043E \u0443 \u0441\u0435\u0431\u044F");
+      return false;
+    }
+    if (forEveryone && !window.confirm("\u0423\u0434\u0430\u043B\u0438\u0442\u044C \u0441\u043E\u043E\u0431\u0449\u0435\u043D\u0438\u0435 \u0443 \u0432\u0441\u0435\u0445?")) {
+      return false;
+    }
+    try {
+      if (forEveryone) {
+        if (typeof (BT == null ? void 0 : BT.deleteMessage) !== "function") {
+          throw new Error("\u0423\u0434\u0430\u043B\u0435\u043D\u0438\u0435 \u0443 \u0432\u0441\u0435\u0445 \u043D\u0435\u0434\u043E\u0441\u0442\u0443\u043F\u043D\u043E");
+        }
+        const sent = await BT.deleteMessage(
+          msg.chatId,
+          msg,
+          !!((_a = this.currentChat) == null ? void 0 : _a.isGroup)
+        );
+        if (sent === false) throw new Error("\u041D\u0435 \u0443\u0434\u0430\u043B\u043E\u0441\u044C \u043E\u0442\u043F\u0440\u0430\u0432\u0438\u0442\u044C \u0443\u0434\u0430\u043B\u0435\u043D\u0438\u0435");
+      }
+      if (typeof (Storage == null ? void 0 : Storage.deleteMessage) !== "function") {
+        throw new Error("\u0423\u0434\u0430\u043B\u0435\u043D\u0438\u0435 \u0438\u0437 \u0445\u0440\u0430\u043D\u0438\u043B\u0438\u0449\u0430 \u043D\u0435\u0434\u043E\u0441\u0442\u0443\u043F\u043D\u043E");
+      }
+      await Storage.deleteMessage(msg.chatId, msg);
+      if (msg.localId) {
+        const nodes = document.querySelectorAll(".message");
+        for (const node of nodes) {
+          if (node.dataset.localMsgId === msg.localId) {
+            node.remove();
+            break;
+          }
+        }
+      }
+      UI.showToast(forEveryone ? "\u{1F5D1} \u0423\u0434\u0430\u043B\u0435\u043D\u043E \u0443 \u0432\u0441\u0435\u0445" : "\u{1F5D1} \u0423\u0434\u0430\u043B\u0435\u043D\u043E \u0443 \u0441\u0435\u0431\u044F");
+      return true;
+    } catch (error) {
+      UI.showToast("\u274C " + ((error == null ? void 0 : error.message) || "\u041D\u0435 \u0443\u0434\u0430\u043B\u043E\u0441\u044C \u0443\u0434\u0430\u043B\u0438\u0442\u044C"));
+      return false;
+    }
+  },
+  async applyRemoteDelete(chatId, messageId, senderPeerId) {
+    if (!chatId || !messageId || !senderPeerId) return false;
+    const messages = await Storage.getMessages(chatId, 500);
+    const msg = messages.find(
+      (item) => item.messageId === messageId && !item.out && item.sender === senderPeerId
+    );
+    if (!msg) return false;
+    await Storage.deleteMessage(chatId, msg);
+    document.querySelectorAll(".message").forEach((node) => {
+      if (node.dataset.messageId === messageId) node.remove();
+    });
+    UI.showToast("\u{1F5D1} \u0421\u043E\u043E\u0431\u0449\u0435\u043D\u0438\u0435 \u0443\u0434\u0430\u043B\u0435\u043D\u043E \u043E\u0442\u043F\u0440\u0430\u0432\u0438\u0442\u0435\u043B\u0435\u043C");
+    return true;
   },
   // Безопасное заполнение bubble (только через DOM API)
   _fillBubble(bubble, msg) {

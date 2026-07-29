@@ -74,7 +74,7 @@ const GroupChat = {
     UI.addGroup(groupData);
     Storage.saveGroup(groupData);
   },
-  async receiveMessage(groupId, senderPeerId, content, type) {
+  async receiveMessage(groupId, senderPeerId, content, type, meta = {}) {
     var _a, _b;
     if (!groupId || !senderPeerId) return;
     const group = UI.groups[groupId];
@@ -107,6 +107,7 @@ const GroupChat = {
     }
     const msg = {
       chatId: groupId,
+      messageId: meta.messageId || (content == null ? void 0 : content.messageId) || CryptoEngine.safeUUID(),
       text,
       type,
       out: false,
@@ -164,6 +165,7 @@ const App = {
     }
   },
   async init() {
+    var _a, _b, _c, _d;
     if (this._initialized) return;
     this._setLoading("\u0413\u0435\u043D\u0435\u0440\u0430\u0446\u0438\u044F \u043A\u043B\u044E\u0447\u0435\u0439...");
     await this._sleep(300);
@@ -222,18 +224,36 @@ const App = {
       Storage.getContacts(),
       Storage.getGroups()
     ]);
-    contacts.forEach((c) => {
+    for (const c of contacts) {
       if (c == null ? void 0 : c.peerId) {
         UI.contacts[c.peerId] = { ...c, online: false };
         UI.unread[c.peerId] = 0;
+        if (c.verified && ((_a = c.keys) == null ? void 0 : _a.ecdh) && ((_b = c.keys) == null ? void 0 : _b.ecdsa)) {
+          try {
+            const derived = await CryptoEngine.peerIdFromKey(c.keys.ecdh);
+            if (derived === c.peerId) {
+              await CryptoEngine.importPeerKey(c.peerId, c.keys);
+              await CryptoEngine.deriveSecret(c.peerId);
+            }
+          } catch (e) {
+            console.warn("Stored contact key restore failed:", c.peerId, e);
+          }
+        }
       }
-    });
-    groups.forEach((g) => {
+    }
+    for (const g of groups) {
       if (g == null ? void 0 : g.groupId) {
+        if (g.keyB64) {
+          try {
+            await CryptoEngine.importGroupKey(g.groupId, g.keyB64);
+          } catch (e) {
+            console.warn("Stored group key restore failed:", g.groupId, e);
+          }
+        }
         UI.groups[g.groupId] = { ...g };
         UI.unread[g.groupId] = 0;
       }
-    });
+    }
     UI.renderContacts();
     UI.renderGroups();
     if (typeof NotifyManager !== "undefined") await NotifyManager.init();
@@ -241,8 +261,18 @@ const App = {
     const sizeEl = document.getElementById("storage-size");
     if (sizeEl) sizeEl.textContent = size;
     document.addEventListener("visibilitychange", () => {
+      var _a2, _b2, _c2;
       if (document.hidden && this.blurEnabled) {
         this._showBlurOverlay();
+      } else if (!document.hidden) {
+        try {
+          (_b2 = (_a2 = window.SecureBTNative) == null ? void 0 : _a2.startBleServer) == null ? void 0 : _b2.call(_a2);
+        } catch (_) {
+        }
+        if (typeof BT !== "undefined") (_c2 = BT._backgroundScan) == null ? void 0 : _c2.call(BT);
+        if (typeof InternetManager !== "undefined" && InternetManager.enabled && (!InternetManager.ws || InternetManager.ws.readyState > 1)) {
+          InternetManager.connectSignaling();
+        }
       }
     });
     setInterval(() => {
@@ -262,7 +292,16 @@ const App = {
     await this._sleep(350);
     UI.showScreen("screen-main");
     this._initialized = true;
+    try {
+      (_d = (_c = window.SecureBTNative) == null ? void 0 : _c.startBleServer) == null ? void 0 : _d.call(_c);
+    } catch (_) {
+    }
+    if (typeof MediaManager !== "undefined") MediaManager.init();
     if (typeof InternetManager !== "undefined") InternetManager.init();
+    setTimeout(() => {
+      var _a2;
+      return (_a2 = BT._backgroundScan) == null ? void 0 : _a2.call(BT);
+    }, 800);
     if (this.lockPassword) this._showBlurOverlay();
     setTimeout(() => {
       if (!BT.isSupported()) {
@@ -432,7 +471,7 @@ const App = {
   },
   async setAvatarFromFile(file) {
     if (!file) return;
-    const blob = await MediaManager._compressImage(file, 256, 0.82);
+    const blob = await MediaManager._compressImage(file, 128, 0.68);
     const dataUrl = await this._blobToDataUrl(blob);
     this.avatar = dataUrl;
     await Storage.saveSetting("avatar", dataUrl);

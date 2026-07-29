@@ -103,11 +103,6 @@
             <span class="peer-name" id="chat-peer-name">Контакт</span>
             <span class="peer-status" id="chat-peer-status">•••</span>
         </div>
-        <div class="chat-actions">
-            <button class="icon-btn" onclick="MediaManager.startVideoCall()" title="Видео">🎥</button>
-            <button class="icon-btn" onclick="MediaManager.startVoiceCall()" title="Голос">📞</button>
-            <button class="icon-btn" onclick="UI.showChatInfo()" title="Инфо">ℹ️</button>
-        </div>
     </div>
 
     <div id="pinned-msg-bar" class="hidden" style="background:#1a1a24; padding:8px 15px; border-bottom:1px solid #333; font-size:13px; display:flex; justify-content:space-between; align-items:center;">
@@ -151,10 +146,8 @@
             <button
                 id="btn-voice"
                 class="voice-btn"
-                onpointerdown="MediaManager.startVoice(event)"
-                onpointerup="MediaManager.stopVoice(event)"
-                onpointercancel="MediaManager.stopVoice(event)"
-                onpointerleave="MediaManager.stopVoice(event)"
+                onclick="MediaManager.toggleVoice(event)"
+                title="Нажмите для записи, ещё раз для остановки"
             >🎤</button>
             <button id="btn-send" class="send-btn hidden" onclick="ChatUI.sendMessage()">➤</button>
         </div>
@@ -235,6 +228,13 @@
                     </label>
                 </div>
                 <div class="setting-row">
+                    <div><span>Экономия медиа</span><small>Снижает качество голоса и звука кружочков для быстрой отправки</small></div>
+                    <label class="toggle">
+                        <input type="checkbox" id="toggle-media-economy" onchange="MediaManager.setEconomyMode(this.checked)">
+                        <span class="slider"></span>
+                    </label>
+                </div>
+                <div class="setting-row">
                     <span>Режим</span>
                     <span id="bt-mode-label" class="badge-green">BLE</span>
                 </div>
@@ -305,6 +305,20 @@
         </div>
 
         <div class="settings-section">
+            <div class="settings-section-title">🧪 Бета-функции</div>
+            <div class="settings-card">
+                <div class="setting-row">
+                    <div><span>Показывать бета-функции</span><small>Нестабильные возможности для тестирования</small></div>
+                    <label class="toggle">
+                        <input type="checkbox" id="toggle-beta-features" onchange="if(window.InternetManager) InternetManager.setBetaEnabled(this.checked)">
+                        <span class="slider"></span>
+                    </label>
+                </div>
+                <div class="settings-warning">⚠️ Интернет-режим пока работает нестабильно. Без собственного рабочего wss:// signaling-сервера он нормально работать не будет.</div>
+            </div>
+        </div>
+
+        <div class="settings-section hidden" id="settings-internet-section">
             <div class="settings-section-title">🌐 Интернет (WebRTC)</div>
             <div class="settings-card">
                 <div class="setting-row">
@@ -407,22 +421,27 @@
             <div id="circle-progress" class="circle-progress"></div>
         </div>
         <p id="circle-timer">0:00</p>
+        <div id="circle-warning" class="circle-warning">
+            ⚠️ Кружочки по Bluetooth могут отправляться очень долго или не дойти.
+            Не закрывайте приложение во время отправки. Можно отменить.
+        </div>
         <div class="circle-controls">
-            <button class="btn-danger-round" onclick="MediaManager.cancelCircle()">✕</button>
-            <button class="btn-record-circle" id="btn-circle-record"
-                onpointerdown="MediaManager.startCircleRecord(event)"
-                onpointerup="MediaManager.stopCircleRecord(event)"
-                onpointercancel="MediaManager.stopCircleRecord(event)"
-                onpointerleave="MediaManager.stopCircleRecord(event)">
+            <button type="button" class="btn-danger-round circle-cancel-btn"
+                onclick="MediaManager.cancelCircle()">Отмена</button>
+            <button type="button" class="btn-record-circle" id="btn-circle-record"
+                aria-label="Начать или остановить запись кружочка"
+                title="Нажмите, чтобы начать или остановить"
+                onclick="MediaManager.startCircleRecord(event)">
                 ⏺
             </button>
-            <button class="btn-success-round" onclick="MediaManager.sendCircle()">✓</button>
+            <button type="button" class="btn-success-round circle-send-btn"
+                id="btn-circle-send" disabled
+                aria-label="Отправить кружочек" onclick="MediaManager.sendCircle()">Отправить</button>
         </div>
     </div>
 </div>
 
 <!-- ЗВОНОК -->
-<div id="screen-call" class="screen"><div class="call-wrap" style="position:relative; width:100%; height:100%; background:#000;"><video id="call-remote-video" autoplay playsinline style="width:100%; height:100%; object-fit:cover;"></video><video id="call-local-video" autoplay playsinline muted style="position:absolute; bottom:120px; right:20px; width:100px; height:150px; border-radius:10px; object-fit:cover; border:2px solid #555; background:#222;"></video><div class="call-controls" style="position:absolute; bottom:30px; left:0; right:0; display:flex; justify-content:center; align-items:center; gap:30px;"><h2 id="call-status" style="position:absolute; top:-60px; text-shadow:1px 1px 3px #000; text-align:center; width:100%;">Звонок...</h2><button class="btn-danger-round" style="width:60px; height:60px; font-size:24px; border-radius:50%;" onclick="if(window.InternetManager) InternetManager.endCall()">📴</button><button id="btn-accept-call" class="btn-success-round hidden" style="width:60px; height:60px; font-size:24px; border-radius:50%;" onclick="if(window.InternetManager) InternetManager.acceptCall()">📞</button></div></div></div>
 <!-- ═══════════════ МОДАЛКИ ═══════════════ -->
 <div id="modal-verify" class="modal hidden">
     <div class="modal-content">

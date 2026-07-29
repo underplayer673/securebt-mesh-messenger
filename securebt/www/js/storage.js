@@ -111,6 +111,7 @@ const Storage = {
 
         const toSave = {
             chatId,
+            messageId: msg.messageId || null,
             text:      enc ? '' : sensitive.text,
             type:      msg.type      || 'text',
             out:       !!msg.out,
@@ -127,9 +128,45 @@ const Storage = {
         };
 
         const id = await this._add('messages', toSave);
+        if (id !== null && id !== undefined) msg.id = id;
         // Применяем лимит асинхронно
         this._enforceLimit(chatId).catch(() => {});
         return id;
+    },
+
+    async deleteMessage(chatId, msg) {
+        if (!this.db || !chatId || !msg) return false;
+        const mediaId = msg.mediaId || null;
+        const deleted = await new Promise((resolve) => {
+            try {
+                const tx = this.db.transaction('messages', 'readwrite');
+                const store = tx.objectStore('messages');
+                if (msg.id !== null && msg.id !== undefined) {
+                    store.delete(msg.id);
+                } else {
+                    const req = store.index('chatId').openCursor(IDBKeyRange.only(chatId));
+                    req.onsuccess = e => {
+                        const cursor = e.target.result;
+                        if (!cursor) return;
+                        const value = cursor.value || {};
+                        const sameMessage = msg.messageId
+                            ? value.messageId === msg.messageId
+                            : value.ts === msg.ts && value.out === !!msg.out;
+                        if (sameMessage) cursor.delete();
+                        else cursor.continue();
+                    };
+                }
+                tx.oncomplete = () => resolve(true);
+                tx.onerror = () => resolve(false);
+            } catch (_) { resolve(false); }
+        });
+        if (deleted && mediaId) {
+            try {
+                const tx = this.db.transaction('media', 'readwrite');
+                tx.objectStore('media').delete(mediaId);
+            } catch (_) {}
+        }
+        return deleted;
     },
 
     async _enforceLimit(chatId) {
@@ -202,9 +239,11 @@ const Storage = {
         if (!this.db || !contact?.peerId) return null;
         const toSave = {
             peerId:   contact.peerId,
+            deviceId: contact.deviceId || null,
             name:     contact.name     || 'Контакт',
             verified: !!contact.verified,
             avatar:   contact.avatar   || null,
+            keys:     contact.keys     || null,
             ts:       Date.now()
         };
         return this._put('contacts', toSave);
@@ -218,12 +257,22 @@ const Storage = {
     // ─── Группы ──────────────────────────────────────────────────
     async saveGroup(group) {
         if (!this.db || !group?.groupId) return null;
+        let keyB64 = group.keyB64 || group.groupKey || null;
+        if (!keyB64 && typeof CryptoEngine !== 'undefined' &&
+            CryptoEngine.groupKeys?.[group.groupId]) {
+            try { keyB64 = await CryptoEngine.exportGroupKey(group.groupId); }
+            catch (_) {}
+        }
+        const keyEnc = keyB64 && this.storageKey
+            ? await this._encryptJson({ keyB64 })
+            : null;
         const toSave = {
             groupId: group.groupId,
             name:    group.name    || 'Группа',
             members: group.members || [],
             myRole:  group.myRole  || 'member',
             adminId: group.adminId || null,
+            keyEnc,
             ts:      Date.now()
         };
         return this._put('groups', toSave);
@@ -231,7 +280,17 @@ const Storage = {
 
     async getGroups() {
         if (!this.db) return [];
-        return this._getAll('groups');
+        const groups = await this._getAll('groups');
+        for (const group of groups) {
+            if (!group?.keyEnc || !this.storageKey) continue;
+            try {
+                const secret = await this._decryptJson(group.keyEnc);
+                group.keyB64 = secret?.keyB64 || null;
+            } catch (_) {
+                group.keyB64 = null;
+            }
+        }
+        return groups;
     },
 
     // ─── Настройки ───────────────────────────────────────────────

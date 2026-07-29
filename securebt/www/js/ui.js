@@ -40,7 +40,8 @@ const UI = {
             verified: !!conn.verified,
             online:   true,
             lastMsg:  existing.lastMsg || null,
-            avatar:   conn.avatar || existing.avatar || null
+            avatar:   conn.avatar || existing.avatar || null,
+            keys:     conn.keys || existing.keys || null
         };
         this.unread[conn.peerId] = this.unread[conn.peerId] || 0;
         this.renderContacts();
@@ -385,28 +386,6 @@ const UI = {
             ChatUI.currentChat = null;
         }
         this.showScreen('screen-main');
-    },
-
-    showChatInfo() {
-        if (typeof ChatUI === 'undefined') return;
-        const chat = ChatUI.currentChat;
-        if (!chat) return;
-
-        if (chat.isGroup) {
-            const g = this.groups[chat.id];
-            if (g) {
-                this.showToast(
-                    `Группа: ${g.name} · ${g.members.length} уч.`
-                );
-            }
-        } else {
-            const c = this.contacts[chat.id];
-            if (c) {
-                this.showToast(
-                    `${c.name} · ${c.verified ? '✅ Верифицирован' : '⚠️ Нет'}`
-                );
-            }
-        }
     },
 
     // ─── Toast ───────────────────────────────────────────────────

@@ -7,6 +7,7 @@ const ChatUI = {
     MAX_BLOB_URLS:    150,
     MAX_MSGS_IN_DOM:  100,
     _localSeq:        0,
+    _mediaSending:    false,
 
     // ─── Blob URL менеджмент ──────────────────────────────────────
     _createBlobUrl(blob) {
@@ -104,11 +105,22 @@ const ChatUI = {
         if (!chat?.id) return;
 
         if (MediaManager.pendingMedia) {
+            if (this._mediaSending) {
+                UI.showToast('⏳ Дождитесь окончания текущей отправки');
+                return;
+            }
             const pending = MediaManager.pendingMedia;
             MediaManager.clearPreview();
-            this._sendMedia(chat.id, chat.isGroup, pending).catch(e => {
-                console.error('media background send error:', e);
-            });
+            this._mediaSending = true;
+            (async () => {
+                try {
+                    await this._sendMedia(chat.id, chat.isGroup, pending);
+                } catch (e) {
+                    console.error('media background send error:', e);
+                } finally {
+                    this._mediaSending = false;
+                }
+            })();
             return;
         }
 
@@ -122,6 +134,7 @@ const ChatUI = {
 
         const msg = {
             chatId: chat.id,
+            messageId: CryptoEngine.safeUUID(),
             text,
             type:   'text',
             out:    true,
@@ -136,9 +149,9 @@ const ChatUI = {
             let ok = false;
             // Пробуем Bluetooth
             if (chat.isGroup) {
-                ok = await BT.sendGroupMessage(chat.id, text, 'text');
+                ok = await BT.sendGroupMessage(chat.id, text, 'text', msg.messageId);
             } else {
-                ok = await BT.sendMessage(chat.id, text, 'text');
+                ok = await BT.sendMessage(chat.id, text, 'text', msg.messageId);
             }
             // Если BT не доставил — пробуем через интернет
             if (!ok && typeof InternetManager !== 'undefined' && InternetManager.enabled) {
@@ -147,7 +160,7 @@ const ChatUI = {
                         const payload = await CryptoEngine.encrypt(chat.id, text, true);
                         return InternetManager.broadcastRaw(
                             MeshRouter.createPacket('GROUP_MSG', {
-                                groupId: chat.id, payload, type: 'text'
+                                groupId: chat.id, payload, type: 'text', messageId: msg.messageId
                             })
                         );
                     })();
@@ -155,7 +168,9 @@ const ChatUI = {
                     const payload = await CryptoEngine.encrypt(chat.id, text, false);
                     ok = InternetManager.sendRaw(
                         chat.id,
-                        MeshRouter.createPacket('MSG', { payload, type: 'text' }, chat.id)
+                        MeshRouter.createPacket(
+                            'MSG', { payload, type: 'text', messageId: msg.messageId }, chat.id
+                        )
                     );
                 }
             }
@@ -179,6 +194,7 @@ const ChatUI = {
         const blobUrl = this._createBlobUrl(blob);
         const msg = {
             chatId:   id,
+            messageId: CryptoEngine.safeUUID(),
             type,
             text:     this._mediaLabel(type, duration, name),
             out:      true,
@@ -201,12 +217,12 @@ const ChatUI = {
 
             if (isGroup) {
                 const ok = await BT.sendGroupMedia(id, blob, type, {
-                    name, size, duration
+                    name, size, duration, messageId: msg.messageId
                 });
                 if (!ok) throw new Error('Media send failed');
             } else {
                 const ok = await BT.sendMedia(id, blob, type, {
-                    name, size, duration
+                    name, size, duration, messageId: msg.messageId
                 });
                 if (!ok) throw new Error('Media send failed');
             }
@@ -244,7 +260,7 @@ const ChatUI = {
             UI.showToast('📌 Сообщение закреплено');
         }
     },
-    async receiveMessage(peerId, content, type = 'text') {
+    async receiveMessage(peerId, content, type = 'text', meta = {}) {
         if (!peerId) return;
 
         let text    = '';
@@ -278,6 +294,7 @@ const ChatUI = {
 
         const msg = {
             chatId: peerId,
+            messageId: meta.messageId || content?.messageId || CryptoEngine.safeUUID(),
             text,
             type,
             out:    false,
@@ -378,6 +395,7 @@ const ChatUI = {
         const wrap = document.createElement('div');
         wrap.className = `message ${msg.out ? 'out' : 'in'}`;
         wrap.dataset.localMsgId = msg.localId;
+        if (msg.messageId) wrap.dataset.messageId = msg.messageId;
 
         // Имя отправителя (в группах)
         if (!msg.out && msg.sender) {
@@ -410,7 +428,146 @@ const ChatUI = {
         }
         wrap.appendChild(timeEl);
 
+        const actions = document.createElement('div');
+        actions.className = 'message-actions';
+
+        if ((msg.type || 'text') === 'text') {
+            actions.appendChild(this._createMessageAction(
+                'Копировать',
+                'copy',
+                () => this.copyMessageText(msg.text || '')
+            ));
+        }
+
+        if (msg.out) {
+            actions.appendChild(this._createMessageAction(
+                'Удалить у себя',
+                'delete-local',
+                () => this.deleteMessage(msg, false)
+            ));
+            actions.appendChild(this._createMessageAction(
+                'Удалить у всех',
+                'delete-all',
+                () => this.deleteMessage(msg, true)
+            ));
+        }
+
+        if (actions.childElementCount) wrap.appendChild(actions);
+
         return wrap;
+    },
+
+    _createMessageAction(label, action, handler) {
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.className = `message-action message-action-${action}`;
+        button.textContent = label;
+        button.addEventListener('click', event => {
+            event.stopPropagation();
+            Promise.resolve(handler()).catch(error => {
+                console.error('message action failed:', error);
+                UI.showToast('❌ ' + (error?.message || 'Ошибка'));
+            });
+        });
+        return button;
+    },
+
+    async copyMessageText(text) {
+        const value = String(text || '');
+        if (!value) return;
+
+        try {
+            if (navigator.clipboard?.writeText) {
+                await navigator.clipboard.writeText(value);
+            } else {
+                const input = document.createElement('textarea');
+                input.value = value;
+                input.setAttribute('readonly', '');
+                input.style.position = 'fixed';
+                input.style.opacity = '0';
+                document.body.appendChild(input);
+                let copied = false;
+                try {
+                    input.select();
+                    copied = document.execCommand('copy');
+                } finally {
+                    input.remove();
+                }
+                if (!copied) throw new Error('Не удалось скопировать');
+            }
+            UI.showToast('📋 Скопировано');
+        } catch (error) {
+            console.error('copy message failed:', error);
+            UI.showToast('❌ Не удалось скопировать');
+            return false;
+        }
+        return true;
+    },
+
+    async deleteMessage(msg, forEveryone = false) {
+        if (!msg?.chatId) {
+            UI.showToast('❌ Сообщение не найдено');
+            return false;
+        }
+
+        if (forEveryone && !msg.messageId) {
+            UI.showToast('❌ Старое сообщение можно удалить только у себя');
+            return false;
+        }
+
+        if (forEveryone && !window.confirm('Удалить сообщение у всех?')) {
+            return false;
+        }
+
+        try {
+            if (forEveryone) {
+                if (typeof BT?.deleteMessage !== 'function') {
+                    throw new Error('Удаление у всех недоступно');
+                }
+                const sent = await BT.deleteMessage(
+                    msg.chatId,
+                    msg,
+                    !!this.currentChat?.isGroup
+                );
+                if (sent === false) throw new Error('Не удалось отправить удаление');
+            }
+
+            if (typeof Storage?.deleteMessage !== 'function') {
+                throw new Error('Удаление из хранилища недоступно');
+            }
+            await Storage.deleteMessage(msg.chatId, msg);
+
+            if (msg.localId) {
+                const nodes = document.querySelectorAll('.message');
+                for (const node of nodes) {
+                    if (node.dataset.localMsgId === msg.localId) {
+                        node.remove();
+                        break;
+                    }
+                }
+            }
+
+            UI.showToast(forEveryone ? '🗑 Удалено у всех' : '🗑 Удалено у себя');
+            return true;
+        } catch (error) {
+            UI.showToast('❌ ' + (error?.message || 'Не удалось удалить'));
+            return false;
+        }
+    },
+
+    async applyRemoteDelete(chatId, messageId, senderPeerId) {
+        if (!chatId || !messageId || !senderPeerId) return false;
+        const messages = await Storage.getMessages(chatId, 500);
+        const msg = messages.find(item =>
+            item.messageId === messageId && !item.out && item.sender === senderPeerId
+        );
+        if (!msg) return false;
+        await Storage.deleteMessage(chatId, msg);
+        document.querySelectorAll('.message').forEach(node => {
+            if (node.dataset.messageId === messageId) node.remove();
+        });
+        UI.showToast('🗑 Сообщение удалено отправителем');
+        return true;
     },
 
     // Безопасное заполнение bubble (только через DOM API)

@@ -35,7 +35,8 @@ const UI = {
       verified: !!conn.verified,
       online: true,
       lastMsg: existing.lastMsg || null,
-      avatar: conn.avatar || existing.avatar || null
+      avatar: conn.avatar || existing.avatar || null,
+      keys: conn.keys || existing.keys || null
     };
     this.unread[conn.peerId] = this.unread[conn.peerId] || 0;
     this.renderContacts();
@@ -292,26 +293,6 @@ const UI = {
       ChatUI.currentChat = null;
     }
     this.showScreen("screen-main");
-  },
-  showChatInfo() {
-    if (typeof ChatUI === "undefined") return;
-    const chat = ChatUI.currentChat;
-    if (!chat) return;
-    if (chat.isGroup) {
-      const g = this.groups[chat.id];
-      if (g) {
-        this.showToast(
-          "\u0413\u0440\u0443\u043F\u043F\u0430: ".concat(g.name, " \xB7 ").concat(g.members.length, " \u0443\u0447.")
-        );
-      }
-    } else {
-      const c = this.contacts[chat.id];
-      if (c) {
-        this.showToast(
-          "".concat(c.name, " \xB7 ").concat(c.verified ? "\u2705 \u0412\u0435\u0440\u0438\u0444\u0438\u0446\u0438\u0440\u043E\u0432\u0430\u043D" : "\u26A0\uFE0F \u041D\u0435\u0442")
-        );
-      }
-    }
   },
   // ─── Toast ───────────────────────────────────────────────────
   showToast(msg, ms = 2800) {

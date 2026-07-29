@@ -24,7 +24,14 @@ const UiMedia = {
     this.currentAudio = audio;
     const btn = containerEl == null ? void 0 : containerEl.querySelector(".audio-play-btn");
     if (btn) btn.textContent = "\u23F8\uFE0F";
-    audio.play();
+    const play = audio.play();
+    if (play == null ? void 0 : play.catch) {
+      play.catch(() => {
+        if (btn) btn.textContent = "\u25B6\uFE0F";
+        this.currentAudio = null;
+        UI.showToast("\u274C \u041D\u0435 \u0443\u0434\u0430\u043B\u043E\u0441\u044C \u0432\u043E\u0441\u043F\u0440\u043E\u0438\u0437\u0432\u0435\u0441\u0442\u0438 \u0430\u0443\u0434\u0438\u043E");
+      });
+    }
     audio.onended = () => {
       if (btn) btn.textContent = "\u25B6\uFE0F";
       this.currentAudio = null;

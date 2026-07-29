@@ -2,6 +2,7 @@
 
 const InternetManager = {
     enabled: false,
+    betaEnabled: false,
     ws: null,
     peers: {},
     pendingPackets: {},
@@ -37,15 +38,40 @@ const InternetManager = {
         window.addEventListener('online', () => {
             if (this.enabled) this.connectSignaling();
         });
+        this.betaEnabled = localStorage.getItem('sbt_beta_features') === '1';
+        const betaToggle = document.getElementById('toggle-beta-features');
+        if (betaToggle) betaToggle.checked = this.betaEnabled;
+        this._applyBetaUi();
+
         const saved = localStorage.getItem('sbt_internet');
         this.SIGNALING_SERVER = localStorage.getItem('sbt_signal_server') || this.DEFAULT_SIGNALING_SERVER;
         const serverInput = document.getElementById('internet-signal-server');
         if (serverInput) serverInput.value = this.SIGNALING_SERVER;
-        if (saved === '1') {
+        if (this.betaEnabled && saved === '1') {
             const t = document.getElementById('toggle-internet');
             if (t) t.checked = true;
             this.setEnabled(true);
+        } else if (!this.betaEnabled) {
+            localStorage.setItem('sbt_internet', '0');
         }
+    },
+
+    _applyBetaUi() {
+        const section = document.getElementById('settings-internet-section');
+        section?.classList.toggle('hidden', !this.betaEnabled);
+    },
+
+    setBetaEnabled(val) {
+        this.betaEnabled = !!val;
+        localStorage.setItem('sbt_beta_features', this.betaEnabled ? '1' : '0');
+        this._applyBetaUi();
+        if (!this.betaEnabled) {
+            const internetToggle = document.getElementById('toggle-internet');
+            if (internetToggle) internetToggle.checked = false;
+            this.setEnabled(false);
+            return;
+        }
+        UI.showToast('⚠️ Бета: интернет-режиму нужен рабочий wss:// signaling-сервер');
     },
 
     _setStatus(text, color) {
@@ -76,6 +102,12 @@ const InternetManager = {
     },
 
     setEnabled(val) {
+        if (val && !this.betaEnabled) {
+            const toggle = document.getElementById('toggle-internet');
+            if (toggle) toggle.checked = false;
+            UI.showToast('Сначала включите «Бета-функции»');
+            return;
+        }
         this.enabled = !!val;
         localStorage.setItem('sbt_internet', this.enabled ? '1' : '0');
         const status = document.getElementById('internet-status');
@@ -125,7 +157,7 @@ const InternetManager = {
             this.ws.onopen = () => {
                 clearTimeout(this.connectTimer);
                 this.reconnectAttempt = 0;
-                this._setStatus('Онлайн (signaling)', '#00aa00');
+                this._setStatus('Онлайн (P2P best-effort)', '#00aa00');
                 this.ws.send(JSON.stringify({ type: 'HELLO', id: App.myId }));
                 this._startHealth();
                 this.connectKnownPeers();
@@ -134,6 +166,8 @@ const InternetManager = {
                 try {
                     const msg = JSON.parse(e.data);
                     if (!msg || msg.src === App.myId || msg.target !== App.myId) return;
+                    if (['OFFER', 'ANSWER', 'CANDIDATE'].includes(msg.type) &&
+                        !(await this._verifySignal(msg))) return;
                     if (msg.type === 'OFFER') await this.handleOffer(msg);
                     if (msg.type === 'ANSWER') await this.handleAnswer(msg);
                     if (msg.type === 'CANDIDATE') await this.handleCandidate(msg);
@@ -203,8 +237,14 @@ const InternetManager = {
         const pc = new RTCPeerConnection(this._rtcConfig());
         this.peers[peerId] = { pc, channel: null };
 
-        pc.onicecandidate = e => {
-            if (e.candidate) this.ws.send(JSON.stringify({ type: 'CANDIDATE', target: peerId, src: App.myId, candidate: e.candidate }));
+        this._watchPeer(peerId, pc);
+        pc.onicecandidate = async e => {
+            if (e.candidate && this.ws?.readyState === 1) {
+                this.ws.send(JSON.stringify(await this._signSignal({
+                    type: 'CANDIDATE', target: peerId, src: App.myId,
+                    candidate: e.candidate
+                })));
+            }
         };
 
         const channel = pc.createDataChannel('securebt');
@@ -212,15 +252,29 @@ const InternetManager = {
 
         const offer = await pc.createOffer();
         await pc.setLocalDescription(offer);
-        this.ws.send(JSON.stringify({ type: 'OFFER', target: peerId, src: App.myId, offer }));
+        this.ws.send(JSON.stringify(await this._signSignal({
+            type: 'OFFER', target: peerId, src: App.myId, offer
+        })));
     },
 
     async handleOffer(msg) {
+        const existing = this.peers[msg.src];
+        if (existing?.pc) {
+            if (App.myId < msg.src && existing.pc.signalingState !== 'closed') return;
+            clearTimeout(existing.timer);
+            try { existing.pc.close(); } catch (_) {}
+        }
         const pc = new RTCPeerConnection(this._rtcConfig());
         this.peers[msg.src] = { pc, channel: null };
 
-        pc.onicecandidate = e => {
-            if (e.candidate) this.ws.send(JSON.stringify({ type: 'CANDIDATE', target: msg.src, src: App.myId, candidate: e.candidate }));
+        this._watchPeer(msg.src, pc);
+        pc.onicecandidate = async e => {
+            if (e.candidate && this.ws?.readyState === 1) {
+                this.ws.send(JSON.stringify(await this._signSignal({
+                    type: 'CANDIDATE', target: msg.src, src: App.myId,
+                    candidate: e.candidate
+                })));
+            }
         };
         pc.ondatachannel = e => this.setupChannel(msg.src, e.channel);
 
@@ -228,7 +282,9 @@ const InternetManager = {
         await this.flushIce(msg.src);
         const answer = await pc.createAnswer();
         await pc.setLocalDescription(answer);
-        this.ws.send(JSON.stringify({ type: 'ANSWER', target: msg.src, src: App.myId, answer }));
+        this.ws.send(JSON.stringify(await this._signSignal({
+            type: 'ANSWER', target: msg.src, src: App.myId, answer
+        })));
     },
 
     async handleAnswer(msg) {
@@ -266,6 +322,56 @@ const InternetManager = {
         }
     },
 
+    async _signSignal(msg) {
+        const keys = await CryptoEngine.exportPublicKey();
+        const signed = { ...msg, keys, ts: Date.now() };
+        signed.sig = await CryptoEngine.signObject(signed);
+        return signed;
+    },
+
+    async _verifySignal(msg) {
+        if (!msg?.src || !msg?.keys?.ecdh || !msg?.keys?.ecdsa || !msg.sig) return false;
+        if (Math.abs(Date.now() - Number(msg.ts || 0)) > 120000) return false;
+        try {
+            const derived = await CryptoEngine.peerIdFromKey(msg.keys.ecdh);
+            if (derived !== msg.src || !UI.contacts?.[msg.src]?.verified) return false;
+            const unsigned = { ...msg };
+            delete unsigned.sig;
+            const valid = await CryptoEngine.verifyObject(unsigned, msg.sig, msg.keys.ecdsa);
+            if (!valid) return false;
+            if (!CryptoEngine.publicKeys[msg.src]) {
+                await CryptoEngine.importPeerKey(msg.src, msg.keys);
+                await CryptoEngine.deriveSecret(msg.src);
+            }
+            return true;
+        } catch (e) {
+            console.warn('Signal verification failed:', e);
+            return false;
+        }
+    },
+
+    _watchPeer(peerId, pc) {
+        const entry = this.peers[peerId];
+        if (!entry) return;
+        clearTimeout(entry.timer);
+        entry.timer = setTimeout(() => {
+            if (pc.connectionState === 'connected') return;
+            try { pc.close(); } catch (_) {}
+            if (this.peers[peerId]?.pc === pc) delete this.peers[peerId];
+            if (this.enabled && this.ws?.readyState === 1 && App.myId < peerId) {
+                setTimeout(() => this.initiateConnection(peerId).catch(() => {}), 1500);
+            }
+        }, 20000);
+        pc.onconnectionstatechange = () => {
+            if (pc.connectionState === 'connected') {
+                clearTimeout(this.peers[peerId]?.timer);
+            } else if (['failed', 'closed'].includes(pc.connectionState)) {
+                clearTimeout(this.peers[peerId]?.timer);
+                if (this.peers[peerId]?.pc === pc) delete this.peers[peerId];
+            }
+        };
+    },
+
     setupChannel(peerId, channel) {
         if (!this.peers[peerId]) this.peers[peerId] = { pc: null, channel: null };
         this.peers[peerId].channel = channel;
@@ -292,12 +398,13 @@ const InternetManager = {
             if (UI.contacts?.[peerId]?.verified && typeof GroupChat !== 'undefined') {
                 GroupChat.sendPendingInvitesTo(peerId).catch(() => {});
             }
+            if (typeof BT !== 'undefined') BT._flushPendingDeletes().catch(() => {});
         };
         channel.onmessage = async (e) => {
             try {
                 const packet = JSON.parse(e.data);
-                if (packet.type?.startsWith('CALL_')) {
-                    this.handleCallMsg(peerId, packet);
+                if (packet.type?.startsWith('CALL_') && packet.type !== 'CALL_SIGNAL') {
+                    console.warn('Rejected unauthenticated call signal');
                     return;
                 }
                 const forMe = MeshRouter.receivePacket(packet, peerId + '_webrtc');
@@ -305,10 +412,12 @@ const InternetManager = {
             } catch(err) {}
         };
         channel.onclose = () => {
-            delete this.peers[peerId];
-            MeshRouter.removeNeighbor(peerId);
+            if (this.peers[peerId]?.channel === channel) {
+                delete this.peers[peerId];
+                MeshRouter.removeNeighbor(peerId);
+            }
             if (this.enabled && this.ws?.readyState === 1) {
-                this._setStatus('Онлайн (signaling)', '#00aa00');
+                this._setStatus('Онлайн (P2P best-effort)', '#00aa00');
             }
         };
     },
@@ -347,46 +456,37 @@ const InternetManager = {
     connectKnownPeers() {
         if (!this.enabled) return;
         Object.values(UI.contacts || {})
-            .filter(c => c?.peerId && c.verified)
+            .filter(c => c?.peerId && c.verified && App.myId < c.peerId)
             .forEach(c => this.initiateConnection(c.peerId).catch(() => {}));
     },
 
     async sendCallSignal(peerId, msg) {
-        const p = this.peers[peerId];
-        if (p && p.channel?.readyState === 'open') {
-            p.channel.send(JSON.stringify(msg));
-            return true;
+        if (!CryptoEngine.sharedSecrets?.[peerId]) return false;
+        try {
+            const payload = await CryptoEngine.encrypt(
+                peerId, JSON.stringify(msg), false
+            );
+            return await MeshRouter.sendViaMesh(
+                'CALL_SIGNAL', { payload }, peerId
+            );
+        } catch (e) {
+            console.warn('Call signal failed:', e);
+            return false;
         }
-
-        if (typeof MeshRouter !== 'undefined' &&
-            typeof CryptoEngine !== 'undefined' &&
-            CryptoEngine.sharedSecrets?.[peerId]) {
-            try {
-                const payload = await CryptoEngine.encrypt(
-                    peerId, JSON.stringify(msg), false
-                );
-                const ok = await MeshRouter.sendViaMesh(
-                    'CALL_SIGNAL', { payload }, peerId
-                );
-                if (ok) return true;
-            } catch (e) {
-                console.warn('BT call signal failed:', e);
-            }
-        }
-
-        if (this.enabled) return this.sendRaw(peerId, msg);
-        return false;
     },
 
-    broadcastRaw(packet) {
+    broadcastRaw(packet, excludeDeviceId = null) {
         let sent = false;
         for (const pid in this.peers) {
+            if (excludeDeviceId === pid + '_webrtc' || excludeDeviceId === pid + '_relay') continue;
             if (this.sendRaw(pid, packet)) sent = true;
         }
         if (this.ws?.readyState === 1 && typeof UI !== 'undefined') {
             Object.values(UI.contacts || {})
                 .filter(c => c?.peerId && c.verified)
                 .forEach(c => {
+                    if (excludeDeviceId === c.peerId + '_webrtc' ||
+                        excludeDeviceId === c.peerId + '_relay') return;
                     try {
                         this.ws.send(JSON.stringify({
                             type: 'RELAY_PACKET',
